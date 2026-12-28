@@ -2,6 +2,11 @@
 
 Updated: 2026-12-29 (Asia/Ho_Chi_Minh)
 
+## 2026-12-29 — release 2.1.1
+
+Branch `chore/release-2.1.1`: the version only. The release holds the fixes and
+explicit states below (#43 to #47).
+
 ## 2026-12-29 — states that hid or replaced messages
 
 Branch `fix/session-state-bugs`, from `develop` after 2.1.0 (PR #42 brought

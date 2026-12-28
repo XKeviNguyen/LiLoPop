@@ -277,14 +277,14 @@ On Ubuntu 26.04, download the `.deb` from
 [Releases](https://github.com/XKeviNguyen/LiLoPop/releases) and install it:
 
 ```sh
-sudo apt install ./lcrt_2.1.0_amd64.deb
+sudo apt install ./lcrt_2.1.1_amd64.deb
 ```
 
 Or build it yourself:
 
 ```sh
-scripts/build-deb.sh            # prints target/debian/lcrt_2.1.0_amd64.deb
-sudo apt install ./target/debian/lcrt_2.1.0_amd64.deb
+scripts/build-deb.sh            # prints target/debian/lcrt_2.1.1_amd64.deb
+sudo apt install ./target/debian/lcrt_2.1.1_amd64.deb
 ```
 
 To replace an installed build of the same version, add `--reinstall`. A
