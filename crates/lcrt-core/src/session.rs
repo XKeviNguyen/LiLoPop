@@ -367,15 +367,16 @@ impl SessionOptions {
     /// Otherwise translation targets change live, and which lanes are shown
     /// is presentation only.
     pub fn needs_restart_for(&self, next: &SessionOptions) -> bool {
-        let spoken_changed = self.spoken_language != next.spoken_language;
-        self.mode != next.mode
-            || self.source_id != next.source_id
-            || (spoken_changed
-                && (self.mode != ProcessingMode::Translation
-                    || next
-                        .spoken_language
-                        .language()
-                        .is_some_and(|spoken| self.translation_targets.contains(spoken))))
+        // Targets change live, so the spoken language is compared with those
+        // running now, not only when it differs from the one at the start.
+        let spoken_matters = if self.mode == ProcessingMode::Translation {
+            next.spoken_language
+                .language()
+                .is_some_and(|spoken| self.translation_targets.contains(spoken))
+        } else {
+            self.spoken_language != next.spoken_language
+        };
+        self.mode != next.mode || self.source_id != next.source_id || spoken_matters
     }
 }
 
@@ -515,6 +516,11 @@ mod tests {
         assert!(!running.needs_restart_for(&options(Translation, "monitor", japanese)));
         let english = LanguageSelection::Language(Language::English);
         assert!(running.needs_restart_for(&options(Translation, "monitor", english)));
+        // Also when it is named again after its translation was added.
+        let mut added = options(Translation, "monitor", japanese);
+        added.translation_targets =
+            TranslationTargets::resolve(Some(Language::Japanese), None, None);
+        assert!(added.needs_restart_for(&options(Translation, "monitor", japanese)));
         // Captions send the spoken language to the backend.
         for mode in [
             OfflineCaptions,

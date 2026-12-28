@@ -12,6 +12,10 @@ Branch `feature/streaming-all-languages`, PR #41 into `develop`, release 2.1.0.
   queue 8 → 256 chunks; Stop waits up to 8 s (was 1 s) for the last translation.
 - **Changed after first use:** unfinished sentences get a draft translation;
   each chip's menu changes its lane's language, also in place of the original.
+- **Fixed after review of those changes:** a sentence lost its translation
+  after a quick pause and resume; a failed draft ended the session; Stop waited
+  for an outdated draft; Online Translation could translate into the spoken
+  language; chips lagged behind a new spoken language. Each logic fix has a test.
 - **Verified:** fmt, clippy, workspace tests, rustdoc, packaging tests, live
   speech-to-translation runs, the extracted package on a virtual display. See
   [the report](OFFLINE_LANGUAGES_ACCEPTANCE.md), which also lists what was not.

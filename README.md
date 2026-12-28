@@ -171,12 +171,12 @@ Next to Start, a **language chip** stands for each lane, such as
 | Do this | And this happens |
 | --- | --- |
 | Click a chip | Its lane is hidden or shown again. Hiding only changes what you see: the lane keeps translating, so showing it again is instant. A hidden lane's chip stays, dimmed. At least one lane always stays visible. |
-| Open a chip's menu (its arrow) | Lists the languages its lane can **change to**, at once and in place. **Pause translation** stops that language, so online it stops costing anything, and keeps its text; **Resume translation** continues from the live audio. **Remove language** drops the lane. The other lanes keep running. |
+| Open a chip's menu (its arrow) | Lists the languages its lane can **change to**, at once and in place. **Pause translation** stops that language, so online it stops costing anything, and keeps its finished text; **Resume translation** continues from the live audio. **Remove language** drops the lane. The other lanes keep running. |
 | Open the original lane's menu | **Replace with translation** shows another language where the original was; click the dimmed chip to see the original again. With two translation languages, remove one first. **Spoken language** names what is being spoken. |
 | Click **+** | Lists the languages you can add. The new lane shows **Connecting…** and then translates from the live audio. The other lanes are not restarted. With two translation languages, + is disabled. |
 
-While a session is still starting, the chips only show and hide lanes; the
-other changes are available once captions have started. When every language
+While a session is still starting, the chips only show and hide lanes and set
+the spoken language; the other changes are available once captions have started. When every language
 is paused, the notice under the controls says that no audio is being sent.
 
 Changing mode or audio source restarts a session. In offline modes, changing the spoken language also restarts it.

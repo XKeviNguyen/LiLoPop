@@ -16,7 +16,7 @@ use std::{
     process::{Child, Command, Stdio},
     sync::{
         Arc, Condvar, Mutex,
-        atomic::{AtomicBool, Ordering},
+        atomic::{AtomicBool, AtomicU64, Ordering},
         mpsc::sync_channel,
     },
     thread::{self, JoinHandle},
@@ -71,9 +71,11 @@ struct Response {
     id: u64,
     revision: u64,
     targets: Vec<TargetText>,
-    /// The targets asked for; one without a translation has none.
+    /// The targets tried; one without a translation has none.
     requested: Vec<Language>,
     error: Option<String>,
+    /// It was abandoned before every target was tried.
+    cut_short: bool,
     /// The worker stopped: no later request will be answered.
     fatal: bool,
 }
@@ -82,6 +84,8 @@ struct Pending {
     request: Mutex<Option<Request>>,
     changed: Condvar,
     stopped: AtomicBool,
+    /// The request whose remaining targets are no longer wanted.
+    abandoned: AtomicU64,
 }
 
 /// Owns a local child, so cancellation kills native inference as well as
@@ -201,14 +205,19 @@ impl Worker {
                     id: request.id,
                     revision: request.revision,
                     targets: Vec::new(),
-                    requested: request.targets.clone(),
+                    requested: Vec::new(),
                     error: None,
+                    cut_short: false,
                     fatal: false,
                 };
                 for target in request.targets {
-                    if work.stopped.load(Ordering::Acquire) {
+                    if work.stopped.load(Ordering::Acquire)
+                        || work.abandoned.load(Ordering::Acquire) == request.id
+                    {
+                        response.cut_short = true;
                         break;
                     }
+                    response.requested.push(target);
                     let message =
                         serde_json::json!({"target": target.code(), "text": request.text});
                     let result = (|| {
@@ -244,25 +253,21 @@ impl Worker {
                 // Never block Stop behind a full result mailbox.
                 *delivered.lock().expect("MT result mutex") = Some(response);
                 if failed {
-                    // Wait for replacement work before deciding whether the
-                    // failed configuration is still authoritative. A control
-                    // change can race with delivery of this failure.
+                    // Work that follows a failure means the session goes on:
+                    // the failure was a draft's, or its targets had changed.
                     let (next_id, next_revision) = {
                         let mut slot = work.request.lock().expect("MT request mutex");
                         while slot.is_none() && !work.stopped.load(Ordering::Acquire) {
                             slot = work.changed.wait(slot).expect("MT request mutex");
                         }
                         match slot.as_ref() {
-                            Some(next)
-                                if !work.stopped.load(Ordering::Acquire)
-                                    && next.revision != request.revision =>
-                            {
+                            Some(next) if !work.stopped.load(Ordering::Acquire) => {
                                 (next.id, next.revision)
                             }
                             _ => break,
                         }
                     };
-                    // An obsolete decode may have broken the pipe. Recreate it
+                    // The failed decode may have broken the pipe. Recreate it
                     // on this worker thread, never on the source caption path.
                     drop(process);
                     match Process::start(&root, &child_slot, &work) {
@@ -275,6 +280,7 @@ impl Worker {
                                 targets: Vec::new(),
                                 requested: Vec::new(),
                                 error: Some(error.to_string()),
+                                cut_short: false,
                                 fatal: true,
                             });
                             return;
@@ -294,6 +300,11 @@ impl Worker {
     fn submit(&self, request: Request) {
         *self.pending.request.lock().expect("MT request mutex") = Some(request);
         self.pending.changed.notify_one();
+    }
+
+    /// Skips the targets of request `id` that have not been started.
+    fn abandon(&self, id: u64) {
+        self.pending.abandoned.store(id, Ordering::Release);
     }
 }
 impl Drop for Worker {
@@ -364,6 +375,8 @@ pub(crate) struct LocalTranslation {
     /// Stable speech after `accepted`: the start of an unfinished sentence.
     unfinished: String,
     draft: Option<Draft>,
+    /// A draft failed: none are made until a sentence is translated again.
+    drafts_failed: bool,
     submitted: u64,
     /// Accepted source segments and their translations, not yet taken.
     accepted_texts: Vec<AcceptedText>,
@@ -410,6 +423,7 @@ impl LocalTranslation {
             in_flight: None,
             unfinished: String::new(),
             draft: None,
+            drafts_failed: false,
             submitted: 0,
             accepted_texts: Vec::new(),
             segments: 0,
@@ -473,11 +487,25 @@ impl LocalTranslation {
             return Ok(false);
         }
         if let Some(error) = response.error {
+            if matches!(work, Work::Draft(_)) && !response.fatal {
+                // Only a preview is lost; the finished sentence is still
+                // translated, by a worker that starts afresh.
+                warn!("Offline translation could not draft an unfinished sentence");
+                self.drafts_failed = true;
+                return Ok(false);
+            }
             return Err(TranscriptionError::new(error));
+        }
+        if response.cut_short {
+            // The last whole draft stays until the finished sentence arrives.
+            return Ok(false);
         }
         let changed = !response.targets.is_empty();
         match work {
-            Work::Accepted(segment) => self.publish_segment(&segment, response.targets),
+            Work::Accepted(segment) => {
+                self.drafts_failed = false;
+                self.publish_segment(&segment, response.targets);
+            }
             Work::Draft(text) => {
                 self.draft = Some(Draft {
                     text,
@@ -526,6 +554,8 @@ impl LocalTranslation {
     fn drop_drafts(&mut self, dropped: impl Fn(Language) -> bool) {
         if let Some(draft) = &mut self.draft {
             draft.targets.retain(|text| !dropped(text.language));
+            // Without its text a language is no longer covered by the draft.
+            draft.languages.retain(|language| !dropped(*language));
         }
     }
 
@@ -684,7 +714,17 @@ impl LocalTranslation {
     /// unfinished sentence. Returns whether the translations changed, because
     /// a segment whose draft is complete needs no second decode.
     fn dispatch(&mut self, active: &[Language]) -> bool {
-        if self.in_flight.is_some() || active.is_empty() || self.worker.is_none() {
+        let Some(worker) = self.worker.as_ref().filter(|_| !active.is_empty()) else {
+            return false;
+        };
+        if let Some((id, work)) = &self.in_flight {
+            // A finished sentence should not wait for the rest of a draft
+            // that it has outgrown.
+            if let (Work::Draft(draft), Some(next)) = (work, self.queue.front())
+                && draft != next.text.trim()
+            {
+                worker.abandon(*id);
+            }
             return false;
         }
         let mut changed = false;
@@ -708,7 +748,7 @@ impl LocalTranslation {
             .draft
             .as_ref()
             .is_some_and(|draft| draft.text == self.unfinished && draft.languages == active);
-        if self.unfinished.chars().count() >= MIN_DRAFT_CHARS && !drafted {
+        if self.unfinished.chars().count() >= MIN_DRAFT_CHARS && !drafted && !self.drafts_failed {
             let text = self.unfinished.clone();
             self.submit(active, text.clone(), Work::Draft(text));
         }
@@ -728,7 +768,9 @@ impl LocalTranslation {
     }
 
     fn idle(&self, active: &[Language]) -> bool {
-        self.in_flight.is_none() && (self.queue.is_empty() || active.is_empty())
+        // A draft alone is not worth waiting for: no sentence depends on it.
+        active.is_empty()
+            || (self.queue.is_empty() && !matches!(self.in_flight, Some((_, Work::Accepted(_)))))
     }
 }
 
@@ -981,6 +1023,7 @@ mod tests {
             }],
             requested: vec![Language::English],
             error: None,
+            cut_short: false,
             fatal: false,
         });
         assert!(!adapter.collect().unwrap());
@@ -1079,6 +1122,7 @@ for line in sys.stdin:
             targets: Vec::new(),
             requested: vec![Language::English],
             error: Some("obsolete failure".into()),
+            cut_short: false,
             fatal: false,
         });
         assert!(!adapter.collect().unwrap());
@@ -1415,6 +1459,108 @@ for line in sys.stdin:
     }
 
     #[test]
+    fn a_sentence_is_translated_after_its_draft_was_dropped_by_a_pause() {
+        let root = echo_root("draft-resume");
+        let script = Script {
+            steps: [vec![TranscriptUpdate::append_only("Hello there").unwrap()]].into(),
+            last: finalized("Hello there"),
+        };
+        let control = english_control();
+        let mut adapter = adapter(&root, script, control.clone());
+        let mut seen = vec![String::new()];
+        english(&adapter.push_audio(speech()).unwrap(), &mut seen);
+        settle(&mut adapter, &mut seen);
+        assert_eq!(seen.last().unwrap(), "[Hello there]");
+        control.apply(lcrt_core::TargetChange::Pause(Language::English));
+        adapter.push_audio(chunk()).unwrap();
+        control.apply(lcrt_core::TargetChange::Resume(Language::English));
+        english(&adapter.finish().unwrap(), &mut seen);
+        assert_eq!(seen.last().unwrap(), "[Hello there]");
+        let saved = adapter.take_accepted();
+        assert!(
+            saved
+                .iter()
+                .any(|text| text.lane == CaptionLane::Target(Language::English)),
+            "the translation is missing from history"
+        );
+        drop(adapter);
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn a_failed_draft_does_not_end_the_session_or_lose_the_sentence() {
+        let root = fixture("draft-failure");
+        std::fs::write(
+            root.join("worker.py"),
+            r#"import sys,json
+print('{"ready":true}',flush=True)
+for line in sys.stdin:
+ text=json.loads(line)['text']
+ print(json.dumps({'error':'failed'} if text=='One two' else {'text':'['+text+']'}),flush=True)
+"#,
+        )
+        .unwrap();
+        let script = Script {
+            steps: [
+                vec![TranscriptUpdate::append_only("One two").unwrap()],
+                finalized("One two three."),
+                vec![TranscriptUpdate::append_only("Four five").unwrap()],
+            ]
+            .into(),
+            last: Vec::new(),
+        };
+        let mut adapter = adapter(&root, script, english_control());
+        let mut seen = vec![String::new()];
+        for _ in 0..3 {
+            english(&adapter.push_audio(speech()).unwrap(), &mut seen);
+            settle(&mut adapter, &mut seen);
+        }
+        assert_eq!(
+            seen,
+            ["", "[One two three.]", "[One two three.] [Four five]"]
+        );
+        drop(adapter);
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn a_finished_sentence_does_not_wait_for_the_rest_of_an_old_draft() {
+        let root = echo_root("draft-abandoned");
+        std::fs::write(root.join("hold1"), "").unwrap();
+        let script = Script {
+            steps: [vec![TranscriptUpdate::append_only("One two").unwrap()]].into(),
+            last: finalized("One two three."),
+        };
+        let control = english_control();
+        control.apply(lcrt_core::TargetChange::Add(Language::French));
+        let mut adapter = adapter(&root, script, control);
+        adapter.push_audio(speech()).unwrap();
+        while !root.join("entered1").exists() {
+            thread::sleep(Duration::from_millis(1));
+        }
+        let hold = root.join("hold1");
+        let release = thread::spawn(move || {
+            thread::sleep(Duration::from_millis(200));
+            std::fs::remove_file(hold).unwrap();
+        });
+        let mut seen = vec![String::new()];
+        english(&adapter.finish().unwrap(), &mut seen);
+        release.join().unwrap();
+        assert_eq!(seen.last().unwrap(), "[One two three.]");
+        // The draft's first language, then the sentence in both.
+        let decodes = std::fs::read_dir(&root)
+            .unwrap()
+            .filter(|entry| {
+                let name = entry.as_ref().unwrap().file_name();
+                name.to_string_lossy().starts_with("entered")
+            })
+            .count();
+        assert_eq!(decodes, 3);
+        drop(adapter);
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
     fn a_lane_changes_language_while_speech_continues() {
         let root = echo_root("change");
         let script = Script {
@@ -1579,6 +1725,7 @@ for line in sys.stdin:
             }],
             requested: vec![Language::English],
             error: None,
+            cut_short: false,
             fatal: false,
         });
         assert!(!adapter.collect().unwrap());
@@ -1781,6 +1928,7 @@ for line in sys.stdin:
             targets: Vec::new(),
             requested: Vec::new(),
             error: Some("restart failed".into()),
+            cut_short: false,
             fatal: true,
         });
         // Requeueing it would wait forever on a worker that has exited.

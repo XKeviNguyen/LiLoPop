@@ -781,6 +781,8 @@ impl CaptionWindow {
             if self.send(CaptionUiAction::Start(options.clone())) {
                 *self.session.borrow_mut() = Some(options);
                 self.set_phase(SessionPhase::Starting);
+                // The chips follow the new options while the old session ends.
+                self.refresh_lanes();
             }
         }
     }
