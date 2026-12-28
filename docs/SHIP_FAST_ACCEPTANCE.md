@@ -1,5 +1,8 @@
 # LILOPOP ship-fast offline acceptance
 
+> Historical: the speech and translation models described here were replaced. See
+> [the offline language report](OFFLINE_LANGUAGES_ACCEPTANCE.md).
+
 Ubuntu AMD64, 2026-10-03. This report supersedes the offline-translation
 limitations in the historical PR #30 acceptance report.
 

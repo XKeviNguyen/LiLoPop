@@ -1,94 +1,90 @@
-//! Which Whisper model file Offline Captions load.
+//! Which speech model Offline Captions load.
 //!
-//! LILOPOP is installed with a multilingual model, so Offline Captions work
-//! without any setup. A custom model is optional and chosen in Settings.
+//! LILOPOP is installed with one streaming model for every language it
+//! offers, so Offline Captions work without any setup. A custom Whisper model
+//! is optional and chosen in Settings.
 
-use std::{
-    fs,
-    path::{Path, PathBuf},
-};
+use lcrt_core::Language;
+use std::path::{Path, PathBuf};
 
-/// File name of the built-in model: Whisper Tiny, multilingual.
-const BUILT_IN_FILE: &str = "ggml-tiny.bin";
-/// The built-in model's exact size. Comparing it catches a truncated or
-/// replaced file without hashing 78 MB on every Start; the package build
-/// verifies the pinned SHA-256 (see `packaging/models.json`).
-const BUILT_IN_BYTES: u64 = 77_691_713;
+/// The selected offline speech model. Custom selections are Whisper models.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub(crate) enum SpeechModel {
+    Whisper {
+        path: PathBuf,
+        language: Option<String>,
+    },
+    Streaming {
+        root: PathBuf,
+        /// `None` recognizes the language automatically.
+        language: Option<Language>,
+    },
+}
+
+/// The model to load: a Whisper model given for this run, else the user's
+/// custom one, else the built-in streaming model. A missing custom model is
+/// reported, never silently replaced.
+pub(crate) fn speech_model(
+    run_override: Option<&Path>,
+    custom: Option<&Path>,
+    built_in: Option<&Path>,
+    language: Option<Language>,
+) -> Result<SpeechModel, MissingModel> {
+    let (path, missing) = match (run_override, custom) {
+        (Some(path), _) => (path, MissingModel::RunOverride),
+        (None, Some(path)) => (path, MissingModel::Custom),
+        (None, None) => {
+            return built_in
+                .filter(|root| root.is_dir())
+                .map(|root| SpeechModel::Streaming {
+                    root: root.to_owned(),
+                    language,
+                })
+                .ok_or(MissingModel::BuiltIn);
+        }
+    };
+    if !path.is_file() {
+        return Err(missing);
+    }
+    Ok(SpeechModel::Whisper {
+        path: path.to_owned(),
+        language: language.map(|language| language.code().to_owned()),
+    })
+}
 
 /// Where the package installs the built-in model, found from the executable
 /// so that an unpacked or relocated installation works too:
-/// `<prefix>/bin/lcrt` uses `<prefix>/share/lcrt/models/ggml-tiny.bin`.
+/// `<prefix>/bin/lcrt` uses `<prefix>/share/lcrt/models`.
 pub(crate) fn built_in_model(executable: &Path) -> Option<PathBuf> {
-    Some(
-        executable
-            .parent()?
-            .parent()?
-            .join("share/lcrt/models")
-            .join(BUILT_IN_FILE),
-    )
+    Some(executable.parent()?.parent()?.join("share/lcrt/models"))
 }
 
 /// Why Offline Captions can't load a model.
 #[derive(Clone, Debug, Eq, PartialEq)]
-pub(crate) enum ModelProblem {
-    BuiltInMissing,
-    BuiltInDamaged,
-    CustomMissing,
-    RunOverrideMissing,
+pub(crate) enum MissingModel {
+    BuiltIn,
+    Custom,
+    RunOverride,
 }
 
-impl ModelProblem {
+impl MissingModel {
     /// What to tell the user.
     pub(crate) fn message(&self) -> &'static str {
         match self {
-            Self::BuiltInMissing => {
+            Self::BuiltIn => {
                 "LILOPOP's built-in speech model is missing. Reinstall LILOPOP to use Offline Captions."
             }
-            Self::BuiltInDamaged => {
-                "LILOPOP's built-in speech model is damaged. Reinstall LILOPOP to use Offline Captions."
-            }
-            Self::CustomMissing => {
+            Self::Custom => {
                 "The custom speech model can't be found. Choose it again in Settings, or turn off \
                  the custom model to use the built-in one."
             }
-            Self::RunOverrideMissing => {
-                "The model given by --model or LCRT_MODEL_PATH can't be found."
-            }
+            Self::RunOverride => "The model given by --model or LCRT_MODEL_PATH can't be found.",
         }
     }
 
     /// Whether Settings can fix it.
     pub(crate) fn needs_settings(&self) -> bool {
-        matches!(self, Self::CustomMissing)
-    }
-}
-
-/// The model file to load: a model given for this run, else the user's
-/// custom model, else the built-in one.
-pub(crate) fn offline_model(
-    run_override: Option<&Path>,
-    custom: Option<&Path>,
-    built_in: Option<&Path>,
-) -> Result<PathBuf, ModelProblem> {
-    if let Some(path) = run_override {
-        return path
-            .is_file()
-            .then(|| path.to_owned())
-            .ok_or(ModelProblem::RunOverrideMissing);
-    }
-    if let Some(path) = custom {
-        return path
-            .is_file()
-            .then(|| path.to_owned())
-            .ok_or(ModelProblem::CustomMissing);
-    }
-    let path = built_in.ok_or(ModelProblem::BuiltInMissing)?;
-    match fs::metadata(path) {
-        Ok(metadata) if metadata.is_file() && metadata.len() == BUILT_IN_BYTES => {
-            Ok(path.to_owned())
-        }
-        Ok(metadata) if metadata.is_file() => Err(ModelProblem::BuiltInDamaged),
-        _ => Err(ModelProblem::BuiltInMissing),
+        matches!(self, Self::Custom)
     }
 }
 
@@ -99,7 +95,9 @@ mod tests {
         path::{Path, PathBuf},
     };
 
-    use super::{BUILT_IN_BYTES, BUILT_IN_FILE, ModelProblem, built_in_model, offline_model};
+    use lcrt_core::Language;
+
+    use super::{MissingModel, SpeechModel, built_in_model, speech_model};
 
     fn scratch(name: &str) -> PathBuf {
         let directory =
@@ -110,91 +108,76 @@ mod tests {
     }
 
     #[test]
+    fn every_language_and_auto_use_the_built_in_streaming_model() {
+        let root = scratch("built-in");
+        for language in Language::ALL.map(Some).into_iter().chain([None]) {
+            assert_eq!(
+                speech_model(None, None, Some(&root), language),
+                Ok(SpeechModel::Streaming {
+                    root: root.clone(),
+                    language,
+                })
+            );
+        }
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn a_chosen_whisper_model_wins_and_the_one_for_this_run_wins_over_settings() {
+        let root = scratch("custom");
+        let (run, custom) = (root.join("run.bin"), root.join("custom.bin"));
+        fs::write(&run, b"run").unwrap();
+        fs::write(&custom, b"custom").unwrap();
+        let whisper = |path: &Path, language: Option<&str>| {
+            Ok(SpeechModel::Whisper {
+                path: path.to_owned(),
+                language: language.map(str::to_owned),
+            })
+        };
+        assert_eq!(
+            speech_model(None, Some(&custom), Some(&root), Some(Language::Japanese)),
+            whisper(&custom, Some("ja"))
+        );
+        assert_eq!(
+            speech_model(Some(&run), Some(&custom), Some(&root), None),
+            whisper(&run, None)
+        );
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
     fn the_built_in_model_is_found_beside_the_installed_executable() {
         assert_eq!(
             built_in_model(Path::new("/usr/bin/lcrt")),
-            Some(PathBuf::from("/usr/share/lcrt/models/ggml-tiny.bin"))
+            Some(PathBuf::from("/usr/share/lcrt/models"))
         );
         assert_eq!(
             built_in_model(Path::new("/opt/lcrt/bin/lcrt")),
-            Some(PathBuf::from("/opt/lcrt/share/lcrt/models/ggml-tiny.bin"))
+            Some(PathBuf::from("/opt/lcrt/share/lcrt/models"))
         );
         assert_eq!(built_in_model(Path::new("lcrt")), None);
     }
 
     #[test]
-    fn the_built_in_model_is_used_unless_another_is_chosen() {
-        let directory = scratch("choice");
-        let built_in = directory.join(BUILT_IN_FILE);
-        fs::File::create(&built_in)
-            .unwrap()
-            .set_len(BUILT_IN_BYTES)
-            .unwrap();
-        let custom = directory.join("custom.bin");
-        fs::write(&custom, b"model").unwrap();
-
+    fn a_missing_model_is_reported_not_replaced() {
+        let root = scratch("problems");
+        let missing = root.join("missing.bin");
+        for built_in in [None, Some(missing.as_path())] {
+            assert_eq!(
+                speech_model(None, None, built_in, None),
+                Err(MissingModel::BuiltIn)
+            );
+        }
         assert_eq!(
-            offline_model(None, None, Some(&built_in)),
-            Ok(built_in.clone())
+            speech_model(None, Some(&missing), Some(&root), None),
+            Err(MissingModel::Custom)
         );
         assert_eq!(
-            offline_model(None, Some(&custom), Some(&built_in)),
-            Ok(custom.clone())
+            speech_model(Some(&missing), None, Some(&root), None),
+            Err(MissingModel::RunOverride)
         );
-        // A model given for this run wins over both.
-        assert_eq!(
-            offline_model(Some(&custom), None, Some(&built_in)),
-            Ok(custom.clone())
-        );
-        fs::remove_dir_all(directory).unwrap();
-    }
-
-    #[test]
-    fn a_missing_or_damaged_model_is_reported_not_replaced() {
-        let directory = scratch("problems");
-        let built_in = directory.join(BUILT_IN_FILE);
-        let missing = directory.join("missing.bin");
-        assert_eq!(
-            offline_model(None, None, Some(&built_in)),
-            Err(ModelProblem::BuiltInMissing)
-        );
-        assert_eq!(
-            offline_model(None, None, None),
-            Err(ModelProblem::BuiltInMissing)
-        );
-        // A truncated download or a different file is not the built-in model.
-        fs::write(&built_in, b"not a model").unwrap();
-        assert_eq!(
-            offline_model(None, None, Some(&built_in)),
-            Err(ModelProblem::BuiltInDamaged)
-        );
-        // A missing custom model does not silently fall back to another one.
-        let custom = offline_model(None, Some(&missing), Some(&built_in));
-        assert_eq!(custom, Err(ModelProblem::CustomMissing));
-        assert!(ModelProblem::CustomMissing.needs_settings());
-        assert!(!ModelProblem::BuiltInMissing.needs_settings());
-        assert_eq!(
-            offline_model(Some(&missing), None, Some(&built_in)),
-            Err(ModelProblem::RunOverrideMissing)
-        );
-        fs::remove_dir_all(directory).unwrap();
-    }
-
-    #[test]
-    fn the_built_in_model_matches_the_packaging_manifest() {
-        let manifest: serde_json::Value =
-            serde_json::from_str(include_str!("../../../packaging/models.json")).unwrap();
-        let whisper = manifest["models"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .find(|model| model["id"] == "whisper-tiny-multilingual")
-            .unwrap();
-        assert_eq!(whisper["file"], BUILT_IN_FILE);
-        assert_eq!(whisper["size"], BUILT_IN_BYTES);
-        assert_eq!(
-            whisper["destination"],
-            format!("usr/share/lcrt/models/{BUILT_IN_FILE}")
-        );
+        assert!(MissingModel::Custom.needs_settings());
+        assert!(!MissingModel::BuiltIn.needs_settings());
+        fs::remove_dir_all(root).unwrap();
     }
 }

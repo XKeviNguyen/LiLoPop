@@ -30,6 +30,8 @@ use crate::PipeWireError;
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct PipeWireCaptureConfig {
     /// Maximum number of PCM chunks waiting for the application pipeline.
+    /// Speech recognition runs on that pipeline in bursts, and a full queue
+    /// loses speech, so this must outlast the longest burst.
     pub queue_capacity: usize,
     /// Maximum time to wait for PipeWire to enter the streaming state.
     pub startup_timeout: Duration,
@@ -42,7 +44,7 @@ pub struct PipeWireCaptureConfig {
 impl Default for PipeWireCaptureConfig {
     fn default() -> Self {
         Self {
-            queue_capacity: 8,
+            queue_capacity: 256,
             startup_timeout: Duration::from_secs(5),
             shutdown_timeout: Duration::from_secs(5),
             max_chunk_samples: 48_000,
@@ -805,6 +807,14 @@ mod tests {
     };
     use crate::PipeWireError;
     use lcrt_core::{AudioChunk, AudioSourceDescriptor, AudioSourceKind};
+
+    #[test]
+    fn default_queue_outlasts_a_recognition_burst_even_with_short_chunks() {
+        // The smallest usual PipeWire quantum is 256 frames at 48 kHz.
+        let chunk = Duration::from_secs(1) * 256 / 48_000;
+        let capacity = PipeWireCaptureConfig::default().queue_capacity;
+        assert!(chunk * u32::try_from(capacity).unwrap() >= Duration::from_secs(1));
+    }
 
     #[test]
     fn config_rejects_an_unbounded_zero_capacity_queue() {

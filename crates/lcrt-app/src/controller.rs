@@ -27,6 +27,7 @@ use lcrt_openai::{
     transport::WebSocketConnector,
     vocabulary::{self, VocabularyCache, VocabularyError, VocabularyRequest},
 };
+use lcrt_stt_sherpa::StreamingTranscriber;
 use lcrt_stt_whisper::{WhisperBackendError, WhisperConfig, WhisperTranscriber};
 use lcrt_ui_gtk::{
     CaptionUiAction, CredentialTone, CredentialView, EnteredApiKey, GtkCaptionSink, VocabularyCard,
@@ -36,7 +37,7 @@ use tracing::{error, info, warn};
 
 use crate::{
     history::History,
-    models::offline_model,
+    models::{SpeechModel, speech_model},
     offline_translation::{LocalTranslation, UNSUPPORTED, supports},
     settings::SettingsStore,
 };
@@ -206,7 +207,7 @@ struct PipelineSession {
     /// Whether this active session processes audio locally.
     offline: bool,
     /// A fixed spoken language restricts local live additions to shipped pairs.
-    offline_source: Option<Language>,
+    offline_source: Option<Option<Language>>,
     /// Its targets whose session failed, shown in the error banner.
     failures: LaneFailures,
 }
@@ -309,12 +310,11 @@ pub(crate) enum ControllerOutcome {
 /// The processing backend a session will use, resolved before it starts.
 enum Backend {
     Offline {
-        model_path: PathBuf,
-        language: Option<String>,
+        speech: SpeechModel,
         /// The model was chosen in Settings, not built in or given for
         /// this run.
         custom_model: bool,
-        translation: Option<(Language, TargetControl)>,
+        translation: Option<(Option<Language>, TargetControl)>,
     },
     Online {
         key: ApiKey,
@@ -496,9 +496,15 @@ impl Controller {
             ..
         }) = &self.state
         {
-            if let (Some(source), TargetChange::Add(target)) = (offline_source, change)
-                && !supports(*source, target)
-            {
+            let before = control.targets();
+            let refused = offline_source.is_some_and(|source| match change {
+                TargetChange::Add(target) => !supports(source, target),
+                TargetChange::Set(targets) => {
+                    targets.iter().any(|target| !supports(source, target))
+                }
+                _ => false,
+            });
+            if refused {
                 notify_ui(self.sink.show_error(UNSUPPORTED));
                 if let Some(targets) = control.targets() {
                     notify_ui(self.sink.set_session_targets(targets));
@@ -507,8 +513,10 @@ impl Controller {
             }
             if !control.apply(change) {
                 warn!(?change, "a translation target change was refused");
-            } else if let TargetChange::Remove(language) = change {
-                failures.retire(language, &self.sink);
+            } else if let (Some(before), Some(after)) = (before, control.targets()) {
+                for removed in before.iter().filter(|target| !after.contains(*target)) {
+                    failures.retire(removed, &self.sink);
+                }
             }
             // The window shows the session's targets as this reports them,
             // whatever it showed while the change was on its way.
@@ -610,17 +618,15 @@ impl Controller {
     fn resolve_backend(&self, options: &SessionOptions) -> Result<Backend, (&'static str, bool)> {
         match options.mode {
             ProcessingMode::OfflineCaptions | ProcessingMode::OfflineTranslation => {
-                let model_path = offline_model(
+                let speech = speech_model(
                     self.overrides.model_path.as_deref(),
                     self.preferences.general.custom_model.as_deref(),
                     self.overrides.built_in_model.as_deref(),
+                    options.spoken_language.language(),
                 )
                 .map_err(|problem| (problem.message(), problem.needs_settings()))?;
                 let translation = if options.mode == ProcessingMode::OfflineTranslation {
-                    let source = options
-                        .spoken_language
-                        .language()
-                        .ok_or((UNSUPPORTED, false))?;
+                    let source = options.spoken_language.language();
                     if options
                         .translation_targets
                         .iter()
@@ -633,12 +639,7 @@ impl Controller {
                     None
                 };
                 Ok(Backend::Offline {
-                    model_path,
-                    // Auto lets Whisper detect the language.
-                    language: options
-                        .spoken_language
-                        .language()
-                        .map(|language| language.code().to_owned()),
+                    speech,
                     translation,
                     custom_model: self.overrides.model_path.is_none()
                         && self.preferences.general.custom_model.is_some(),
@@ -1017,14 +1018,20 @@ fn open_backend(
     } = flags;
     match backend {
         Backend::Offline {
-            model_path,
-            language,
+            speech,
             translation,
             ..
         } => {
-            let mut config = WhisperConfig::new(model_path);
-            config.language = language;
-            let transcriber = WhisperTranscriber::new(config)?;
+            let transcriber: Box<dyn Transcriber> = match speech {
+                SpeechModel::Whisper { path, language } => {
+                    let mut config = WhisperConfig::new(path);
+                    config.language = language;
+                    Box::new(WhisperTranscriber::new(config)?)
+                }
+                SpeechModel::Streaming { root, language } => {
+                    Box::new(StreamingTranscriber::new(&root, language)?)
+                }
+            };
             if let Some((source, control)) = translation {
                 let executable = std::env::current_exe()?;
                 let root = executable
@@ -1037,12 +1044,12 @@ fn open_backend(
                     notify_ui(status_sink.set_target_status(language, status));
                 });
                 let translation =
-                    LocalTranslation::new(Box::new(transcriber), source, control, &root, status)?;
+                    LocalTranslation::new(transcriber, source, control, &root, status)?;
                 ready.store(true, Ordering::Release);
                 Ok(Box::new(translation))
             } else {
                 ready.store(true, Ordering::Release);
-                Ok(Box::new(transcriber))
+                Ok(transcriber)
             }
         }
         Backend::Online {
