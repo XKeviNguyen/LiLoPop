@@ -143,10 +143,22 @@ impl AcceptedQueue {
     }
 }
 
+/// Where a session is, as its owner sees it.
+enum State {
+    /// Audio goes to the worker. Dropping the sender tells it to finish.
+    Streaming(SyncSender<Vec<f32>>),
+    /// Waiting for the final results, no longer than this.
+    Finishing { deadline: Instant },
+    /// It failed behind caption updates: reported on the next call, after
+    /// those updates are delivered.
+    Failed(TransportError),
+    /// It ended, and its owner knows how.
+    Ended,
+}
+
 /// A running online session. Dropping it cancels the worker.
 pub struct OnlineSession {
-    /// Audio for the worker. Dropping it tells the worker to finish.
-    commands: Option<SyncSender<Vec<f32>>>,
+    state: State,
     events: Receiver<WorkerEvent>,
     worker: Option<JoinHandle<()>>,
     cancel: Arc<AtomicBool>,
@@ -155,12 +167,6 @@ pub struct OnlineSession {
     backlog_full: Arc<AtomicBool>,
     converter: Option<AudioConverter>,
     finish_timeout: Duration,
-    /// Set by `begin_finish`; `wait_finished` waits no longer than this.
-    finish_deadline: Option<Instant>,
-    finished: bool,
-    /// A failure that arrived behind caption updates; reported on the next
-    /// call, after those updates are delivered.
-    pending_failure: Option<TransportError>,
     dropped_blocks: u64,
     accepted: Arc<Mutex<AcceptedQueue>>,
 }
@@ -196,7 +202,7 @@ impl OnlineSession {
                     backlog_full: worker_backlog_full,
                     status,
                     limits,
-                    finishing: false,
+                    stage: Stage::Streaming,
                     held_update: None,
                     accepted: worker_accepted,
                 };
@@ -206,48 +212,52 @@ impl OnlineSession {
                 TranscriptionError::new(format!("could not start the online session: {error}"))
             })?;
         Ok(Self {
-            commands: Some(commands),
+            state: State::Streaming(commands),
             events,
             worker: Some(worker),
             cancel,
             backlog_full,
             converter: None,
             finish_timeout: limits.finish + limits.handshake,
-            finish_deadline: None,
-            finished: false,
-            pending_failure: None,
             dropped_blocks: 0,
             accepted,
         })
     }
 
+    /// Ends a failed session with its error.
+    fn report_failure(&mut self) -> Result<(), TranscriptionError> {
+        let State::Failed(error) = &self.state else {
+            return Ok(());
+        };
+        let error = session_error(error);
+        self.state = State::Ended;
+        Err(error)
+    }
+
     fn collect(&mut self) -> Result<Vec<TranscriptUpdate>, TranscriptionError> {
-        if let Some(error) = self.pending_failure.take() {
-            return Err(session_error(&error));
-        }
+        self.report_failure()?;
         let mut updates = Vec::new();
         loop {
             match self.events.try_recv() {
                 Ok(WorkerEvent::Update(update)) => updates.push(update),
                 Ok(WorkerEvent::Failed(error)) => {
-                    self.finished = true;
+                    self.state = State::Failed(error);
                     if updates.is_empty() {
-                        return Err(session_error(&error));
+                        self.report_failure()?;
                     }
                     // Show the last captions first; fail on the next call.
-                    self.pending_failure = Some(error);
                     break;
                 }
                 Ok(WorkerEvent::Done) => {
-                    self.finished = true;
+                    self.state = State::Ended;
                     break;
                 }
                 Err(TryRecvError::Empty) => break,
                 Err(TryRecvError::Disconnected) => {
                     // The worker says how it ended, so silence is a crash.
                     // Captions that came before it are delivered first.
-                    if !self.finished && updates.is_empty() {
-                        self.finished = true;
+                    if !matches!(self.state, State::Ended) && updates.is_empty() {
+                        self.state = State::Ended;
                         return Err(TranscriptionError::new(
                             "The online session stopped unexpectedly. Start captions again.",
                         ));
@@ -278,7 +288,7 @@ impl Transcriber for OnlineSession {
         &mut self,
         chunk: AudioChunk,
     ) -> Result<Vec<TranscriptUpdate>, TranscriptionError> {
-        if self.finished {
+        if matches!(self.state, State::Failed(_) | State::Ended) {
             return self.collect().and_then(|_| {
                 Err(TranscriptionError::new(
                     "The online session has already ended.",
@@ -287,7 +297,7 @@ impl Transcriber for OnlineSession {
         }
         let samples = self.convert(&chunk)?;
         if !samples.is_empty()
-            && let Some(commands) = &self.commands
+            && let State::Streaming(commands) = &self.state
         {
             match commands.try_send(samples) {
                 Ok(()) | Err(TrySendError::Disconnected(_)) => {}
@@ -328,12 +338,10 @@ impl OnlineSession {
     /// instead of adding up. Follow with [`Self::wait_finished`].
     pub fn begin_finish(&mut self) -> Result<Vec<TranscriptUpdate>, TranscriptionError> {
         let updates = self.collect()?;
-        if let Some(error) = self.pending_failure.take() {
-            // A finishing session can report either captions or a failure,
-            // and the failure is what the user must act on.
-            return Err(session_error(&error));
-        }
-        if self.finished {
+        // A finishing session can report either captions or a failure, and
+        // the failure is what the user must act on.
+        self.report_failure()?;
+        if !matches!(self.state, State::Streaming(_)) {
             return Ok(updates);
         }
         let tail = match self.converter.as_mut() {
@@ -342,11 +350,13 @@ impl OnlineSession {
                 .map_err(|error| TranscriptionError::new(error.to_string()))?,
             None => Vec::new(),
         };
-        self.finish_deadline = Some(Instant::now() + self.finish_timeout);
+        let finishing = State::Finishing {
+            deadline: Instant::now() + self.finish_timeout,
+        };
         // Dropping the sender is the finish request, so this never waits on
         // a full queue. If the queue is full the worker is behind: what it
         // holds is stale, and it skips that instead of sending it first.
-        if let Some(commands) = self.commands.take()
+        if let State::Streaming(commands) = std::mem::replace(&mut self.state, finishing)
             && !tail.is_empty()
             && matches!(commands.try_send(tail), Err(TrySendError::Full(_)))
         {
@@ -357,29 +367,28 @@ impl OnlineSession {
 
     /// Waits, within the deadline set by [`Self::begin_finish`], for the
     /// final results.
+    /// Returns at once for a session that was not asked to finish.
     pub fn wait_finished(&mut self) -> Result<Vec<TranscriptUpdate>, TranscriptionError> {
         let mut updates = Vec::new();
-        let deadline = self
-            .finish_deadline
-            .unwrap_or_else(|| Instant::now() + self.finish_timeout);
-        while !self.finished {
+        while let State::Finishing { deadline } = self.state {
             let remaining = deadline.saturating_duration_since(Instant::now());
             if remaining.is_zero() {
                 warn!("online session did not finish in time; closing it locally");
                 self.cancel.store(true, Ordering::Release);
+                self.state = State::Ended;
                 break;
             }
             match self.events.recv_timeout(remaining) {
                 Ok(WorkerEvent::Update(update)) => updates.push(update),
                 Ok(WorkerEvent::Failed(error)) => {
-                    self.finished = true;
+                    self.state = State::Ended;
                     return Err(session_error(&error));
                 }
-                Ok(WorkerEvent::Done) => self.finished = true,
+                Ok(WorkerEvent::Done) => self.state = State::Ended,
                 Err(RecvTimeoutError::Disconnected) => {
                     // Like a missed deadline: keep what was received.
                     warn!("online session stopped unexpectedly while finishing");
-                    self.finished = true;
+                    self.state = State::Ended;
                 }
                 Err(RecvTimeoutError::Timeout) => {}
             }
@@ -398,7 +407,7 @@ impl Drop for OnlineSession {
         // Cancel promptly; the worker checks the flag at every poll and
         // closes its connection itself, so no join is needed here.
         self.cancel.store(true, Ordering::Release);
-        self.commands.take();
+        self.state = State::Ended;
     }
 }
 
@@ -406,6 +415,16 @@ impl Drop for OnlineSession {
 struct EventType {
     #[serde(rename = "type")]
     kind: String,
+}
+
+/// What the worker is doing with its connection, across reconnections.
+#[derive(Clone, Copy)]
+enum Stage {
+    /// Sending live audio; a lost connection is opened again.
+    Streaming,
+    /// Stop was requested: the service has until then to deliver the rest, and
+    /// a lost connection ends the session.
+    Finishing { deadline: Instant },
 }
 
 struct Worker<P> {
@@ -418,7 +437,7 @@ struct Worker<P> {
     backlog_full: Arc<AtomicBool>,
     status: StatusCallback,
     limits: SessionLimits,
-    finishing: bool,
+    stage: Stage,
     /// The newest update, held while the event queue is full.
     held_update: Option<TranscriptUpdate>,
     accepted: Arc<Mutex<AcceptedQueue>>,
@@ -432,7 +451,7 @@ impl<P: Protocol> Worker<P> {
             if self.cancelled() {
                 return;
             }
-            (self.status)(if reconnects == 0 && consecutive_failures == 0 {
+            (self.status)(if reconnects == 0 {
                 OnlineStatus::Connecting
             } else {
                 OnlineStatus::Reconnecting
@@ -442,7 +461,7 @@ impl<P: Protocol> Worker<P> {
                 Ok(()) => break,
                 Err(error)
                     if error.is_transient()
-                        && !self.finishing
+                        && !self.finishing()
                         && consecutive_failures < self.limits.reconnect_delays.len()
                         && reconnects < self.limits.max_reconnects =>
                 {
@@ -460,7 +479,7 @@ impl<P: Protocol> Worker<P> {
                         break;
                     }
                 }
-                Err(error) if self.finishing && error.is_transient() => {
+                Err(error) if self.finishing() && error.is_transient() => {
                     warn!(%error, "online connection lost while stopping");
                     break;
                 }
@@ -480,6 +499,16 @@ impl<P: Protocol> Worker<P> {
             let _ = self.events.send(WorkerEvent::Update(update));
         }
         let _ = self.events.send(WorkerEvent::Done);
+    }
+
+    fn finishing(&self) -> bool {
+        matches!(self.stage, Stage::Finishing { .. })
+    }
+
+    fn finish_by_deadline(&mut self) {
+        self.stage = Stage::Finishing {
+            deadline: Instant::now() + self.limits.finish,
+        };
     }
 
     fn cancelled(&self) -> bool {
@@ -504,7 +533,7 @@ impl<P: Protocol> Worker<P> {
             {
                 Ok(_) | Err(RecvTimeoutError::Timeout) => {}
                 Err(RecvTimeoutError::Disconnected) => {
-                    self.finishing = true;
+                    self.finish_by_deadline();
                     return false;
                 }
             }
@@ -536,7 +565,6 @@ impl<P: Protocol> Worker<P> {
         *consecutive_failures = 0;
         (self.status)(OnlineStatus::Active);
 
-        let mut finish_deadline = None;
         loop {
             if self.cancelled() {
                 return Ok(());
@@ -544,13 +572,15 @@ impl<P: Protocol> Worker<P> {
             if let Some(update) = self.held_update.take() {
                 self.publish(update);
             }
-            self.send_pending_audio(transport, &mut finish_deadline)?;
-            if self.finishing && self.protocol.is_drained() {
-                return Ok(());
-            }
-            if finish_deadline.is_some_and(|deadline| Instant::now() >= deadline) {
-                warn!("online service did not confirm the end of the session in time");
-                return Ok(());
+            self.send_pending_audio(transport)?;
+            if let Stage::Finishing { deadline } = self.stage {
+                if self.protocol.is_drained() {
+                    return Ok(());
+                }
+                if Instant::now() >= deadline {
+                    warn!("online service did not confirm the end of the session in time");
+                    return Ok(());
+                }
             }
             if let Some(text) = transport.receive(self.limits.poll)? {
                 self.handle_event(&text)?;
@@ -585,11 +615,7 @@ impl<P: Protocol> Worker<P> {
         }
     }
 
-    fn send_pending_audio(
-        &mut self,
-        transport: &mut dyn Transport,
-        finish_deadline: &mut Option<Instant>,
-    ) -> Result<(), TransportError> {
+    fn send_pending_audio(&mut self, transport: &mut dyn Transport) -> Result<(), TransportError> {
         let mut skip_stale_audio = false;
         loop {
             // Checked per block: the queue can overflow while a send stalls.
@@ -610,8 +636,8 @@ impl<P: Protocol> Worker<P> {
                 }
                 Err(TryRecvError::Empty) => return Ok(()),
                 Err(TryRecvError::Disconnected) => {
-                    if !self.finishing {
-                        self.begin_finish(transport, finish_deadline)?;
+                    if !self.finishing() {
+                        self.begin_finish(transport)?;
                     }
                     return Ok(());
                 }
@@ -619,13 +645,8 @@ impl<P: Protocol> Worker<P> {
         }
     }
 
-    fn begin_finish(
-        &mut self,
-        transport: &mut dyn Transport,
-        finish_deadline: &mut Option<Instant>,
-    ) -> Result<(), TransportError> {
-        self.finishing = true;
-        *finish_deadline = Some(Instant::now() + self.limits.finish);
+    fn begin_finish(&mut self, transport: &mut dyn Transport) -> Result<(), TransportError> {
+        self.finish_by_deadline();
         for message in self.protocol.finish() {
             transport.send_text(&message)?;
         }
