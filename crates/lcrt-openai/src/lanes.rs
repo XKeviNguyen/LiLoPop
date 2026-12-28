@@ -91,6 +91,10 @@ impl TargetControl {
                 desired.targets = targets;
                 desired.stopped.retain(|stopped| *stopped != language);
             }),
+            TargetChange::Set(targets) => (targets != desired.targets).then(|| {
+                desired.targets = targets;
+                desired.stopped.retain(|stopped| targets.contains(*stopped));
+            }),
             TargetChange::Pause(language) => (desired.targets.contains(language)
                 && !desired.stopped.contains(&language))
             .then(|| desired.stopped.push(language)),
@@ -975,6 +979,30 @@ mod tests {
             !control.apply(TargetChange::Remove(Vietnamese)),
             "the only target"
         );
+    }
+
+    #[test]
+    fn changing_one_language_keeps_the_other_session_and_the_lane_order() {
+        let mut started = start(
+            &[English, Vietnamese],
+            vec![
+                (English, vec![serving("a", "one")]),
+                (Vietnamese, vec![serving("a", "một")]),
+                (Japanese, vec![serving("a", "一")]),
+            ],
+        );
+        started.pump(has(Vietnamese, "một"));
+        started.change(TargetChange::Set(lcrt_core::TranslationTargets::resolve(
+            Some(Japanese),
+            Some(Vietnamese),
+            None,
+        )));
+        let update = started.pump(has(Japanese, "一"));
+        assert_eq!(targets(&update), [Japanese, Vietnamese]);
+        assert_eq!(text(&update, Vietnamese), Some("một"));
+        let count = |language| started.record(language).connects.load(Ordering::SeqCst);
+        assert_eq!((count(Vietnamese), count(Japanese)), (1, 1));
+        started.wait_closed(English);
     }
 
     #[test]

@@ -1,11 +1,14 @@
 //! Local MT runs independently of speech recognition; source captions never
 //! wait for it.
 //!
-//! Only accepted speech is translated: sentences the recognizer will not
-//! rewrite, and the rest of an utterance once it is final. Each accepted
-//! segment is decoded once, in order, one at a time, and its translation is
-//! appended to the lane, so a translation the viewer has read never changes
-//! meaning under them.
+//! Accepted speech is sentences the recognizer will not rewrite, and the rest
+//! of an utterance once it is final. Each accepted segment is translated in
+//! order, one at a time, and appended to the lane, where it never changes.
+//!
+//! While nothing accepted is waiting, the sentence still being spoken gets a
+//! draft translation at the end of the lane, so the viewer need not wait for
+//! the sentence to end. Newer drafts and finally the accepted translation
+//! replace it.
 use std::{
     collections::VecDeque,
     io::{BufRead, BufReader, Read, Write},
@@ -44,6 +47,8 @@ const STOP_WAIT: Duration = Duration::from_secs(8);
 const MAX_SEGMENT_BYTES: usize = 512;
 /// Accepted segments waiting for the worker before the oldest is skipped.
 const MAX_QUEUED_SEGMENTS: usize = 8;
+/// The shortest unfinished sentence worth a draft, in characters.
+const MIN_DRAFT_CHARS: usize = 4;
 /// Marks speech left untranslated.
 const GAP: &str = "…";
 
@@ -66,6 +71,8 @@ struct Response {
     id: u64,
     revision: u64,
     targets: Vec<TargetText>,
+    /// The targets asked for; one without a translation has none.
+    requested: Vec<Language>,
     error: Option<String>,
     /// The worker stopped: no later request will be answered.
     fatal: bool,
@@ -194,6 +201,7 @@ impl Worker {
                     id: request.id,
                     revision: request.revision,
                     targets: Vec::new(),
+                    requested: request.targets.clone(),
                     error: None,
                     fatal: false,
                 };
@@ -265,6 +273,7 @@ impl Worker {
                                 id: next_id,
                                 revision: next_revision,
                                 targets: Vec::new(),
+                                requested: Vec::new(),
                                 error: Some(error.to_string()),
                                 fatal: true,
                             });
@@ -315,6 +324,20 @@ struct Segment {
     after_gap: bool,
 }
 
+/// What the worker is translating.
+enum Work {
+    Accepted(Segment),
+    /// The sentence still being spoken, as far as it is known.
+    Draft(String),
+}
+
+/// The translation of an unfinished sentence.
+struct Draft {
+    text: String,
+    languages: Vec<Language>,
+    targets: Vec<TargetText>,
+}
+
 pub(crate) struct LocalTranslation {
     speech: Box<dyn Transcriber>,
     /// The spoken language, or `None` when the recognizer detects it.
@@ -323,8 +346,8 @@ pub(crate) struct LocalTranslation {
     status: TargetStatusCallback,
     worker: Option<Worker>,
     original: String,
-    /// Each target's published translation. It is only ever appended to, so
-    /// a meaning once shown is never rewritten by a newer hypothesis.
+    /// Each target's accepted translation. It is only ever appended to, so
+    /// a finished sentence is never rewritten by a newer hypothesis.
     targets: Vec<TargetText>,
     revision: u64,
     /// Bytes of the current utterance accepted for translation: sentences of
@@ -336,8 +359,11 @@ pub(crate) struct LocalTranslation {
     anchor: String,
     /// Accepted segments in speech order. Never replaced, only bounded.
     queue: VecDeque<Segment>,
-    /// The one segment being decoded, with its request id.
-    in_flight: Option<(u64, Segment)>,
+    /// The one text being decoded, with its request id.
+    in_flight: Option<(u64, Work)>,
+    /// Stable speech after `accepted`: the start of an unfinished sentence.
+    unfinished: String,
+    draft: Option<Draft>,
     submitted: u64,
     /// Accepted source segments and their translations, not yet taken.
     accepted_texts: Vec<AcceptedText>,
@@ -382,6 +408,8 @@ impl LocalTranslation {
             anchor: String::new(),
             queue: VecDeque::new(),
             in_flight: None,
+            unfinished: String::new(),
+            draft: None,
             submitted: 0,
             accepted_texts: Vec::new(),
             segments: 0,
@@ -395,6 +423,8 @@ impl LocalTranslation {
         };
         if revision != self.revision {
             self.revision = revision;
+            // Lanes that stay keep their draft until the next one.
+            self.drop_drafts(|language| !targets.contains(language) || stopped.contains(&language));
             self.targets.retain(|text| targets.contains(text.language));
             // A paused lane's speech goes untranslated: say so where it stops.
             let paused: Vec<_> = self
@@ -421,7 +451,7 @@ impl LocalTranslation {
             .collect()
     }
 
-    /// Publishes the in-flight segment's translation, at most once.
+    /// Publishes the in-flight translation, at most once.
     fn collect(&mut self) -> Result<bool, TranscriptionError> {
         let Some(response) = self
             .worker
@@ -431,20 +461,38 @@ impl LocalTranslation {
             return Ok(false);
         };
         // A result for no outstanding request, such as a duplicate.
-        let Some((_, segment)) = self.in_flight.take_if(|(id, _)| *id == response.id) else {
+        let Some((_, work)) = self.in_flight.take_if(|(id, _)| *id == response.id) else {
             return Ok(false);
         };
         if response.revision < self.revision && !response.fatal {
             // The targets changed during the decode: translate the segment
             // again for the current targets instead of losing it.
-            self.queue.push_front(segment);
+            if let Work::Accepted(segment) = work {
+                self.queue.push_front(segment);
+            }
             return Ok(false);
         }
         if let Some(error) = response.error {
             return Err(TranscriptionError::new(error));
         }
         let changed = !response.targets.is_empty();
-        for translated in response.targets {
+        match work {
+            Work::Accepted(segment) => self.publish_segment(&segment, response.targets),
+            Work::Draft(text) => {
+                self.draft = Some(Draft {
+                    text,
+                    languages: response.requested,
+                    targets: response.targets,
+                });
+            }
+        }
+        Ok(changed)
+    }
+
+    /// Appends an accepted segment's translations, in place of any draft.
+    fn publish_segment(&mut self, segment: &Segment, translations: Vec<TargetText>) {
+        self.draft = None;
+        for translated in translations {
             if segment.after_gap {
                 self.publish(translated.language, GAP);
             }
@@ -458,7 +506,6 @@ impl LocalTranslation {
                 });
             }
         }
-        Ok(changed)
     }
 
     fn publish(&mut self, language: Language, text: &str) {
@@ -473,20 +520,19 @@ impl LocalTranslation {
                 });
                 self.targets.len() - 1
             });
-        let lane = &mut self.targets[index].text;
-        // Japanese and Chinese sentences follow each other without a space.
-        if !lane.is_empty() && !matches!(language, Language::Japanese | Language::Chinese) {
-            lane.push(' ');
-        }
-        lane.push_str(text.trim());
-        if lane.len() > MAX_LANE_BYTES {
-            *lane = bounded_tail(lane, MAX_LANE_BYTES).to_owned();
+        append(&mut self.targets[index].text, language, text);
+    }
+
+    fn drop_drafts(&mut self, dropped: impl Fn(Language) -> bool) {
+        if let Some(draft) = &mut self.draft {
+            draft.targets.retain(|text| !dropped(text.language));
         }
     }
 
     /// Ends each lane with a gap marker, once, instead of leaving a
     /// translation that looks complete when speech went untranslated.
     fn mark_missing(&mut self, languages: &[Language]) {
+        self.drop_drafts(|language| languages.contains(&language));
         for &language in languages {
             let marked = self
                 .targets
@@ -506,14 +552,19 @@ impl LocalTranslation {
                 targets
                     .iter()
                     .map(|language| {
-                        self.targets
-                            .iter()
-                            .find(|text| text.language == language)
-                            .cloned()
-                            .unwrap_or(TargetText {
-                                language,
-                                text: String::new(),
-                            })
+                        let find = |texts: &[TargetText]| {
+                            texts.iter().find(|text| text.language == language).cloned()
+                        };
+                        let mut lane = find(&self.targets).unwrap_or(TargetText {
+                            language,
+                            text: String::new(),
+                        });
+                        if let Some(draft) =
+                            self.draft.as_ref().and_then(|draft| find(&draft.targets))
+                        {
+                            append(&mut lane.text, language, &draft.text);
+                        }
+                        lane
                     })
                     .collect()
             })
@@ -550,6 +601,8 @@ impl LocalTranslation {
     fn accept(&mut self, update: &TranscriptUpdate, active: &[Language]) {
         let text = update.text();
         let closed = update.status() == CaptionStatus::Final;
+        // Dispatching an accepted segment below must not draft old speech.
+        self.unfinished.clear();
         let end = if closed {
             text.len()
         } else {
@@ -603,6 +656,8 @@ impl LocalTranslation {
         if closed {
             self.accepted = 0;
             self.anchor.clear();
+        } else if let Some(rest) = text.get(self.accepted..end) {
+            self.unfinished.push_str(rest.trim());
         }
     }
 
@@ -625,28 +680,67 @@ impl LocalTranslation {
         }
     }
 
-    /// Sends the oldest accepted segment once the worker is free, so newer
-    /// speech never replaces accepted speech that is still untranslated.
-    fn dispatch(&mut self, active: &[Language]) {
-        if self.in_flight.is_some() || active.is_empty() {
-            return;
+    /// Sends the oldest accepted segment once the worker is free, or else the
+    /// unfinished sentence. Returns whether the translations changed, because
+    /// a segment whose draft is complete needs no second decode.
+    fn dispatch(&mut self, active: &[Language]) -> bool {
+        if self.in_flight.is_some() || active.is_empty() || self.worker.is_none() {
+            return false;
         }
+        let mut changed = false;
+        while let Some(segment) = self.queue.pop_front() {
+            match self
+                .draft
+                .take_if(|draft| draft.text == segment.text.trim() && draft.languages == active)
+            {
+                Some(draft) => {
+                    self.publish_segment(&segment, draft.targets);
+                    changed = true;
+                }
+                None => {
+                    let text = segment.text.clone();
+                    self.submit(active, text, Work::Accepted(segment));
+                    return changed;
+                }
+            }
+        }
+        let drafted = self
+            .draft
+            .as_ref()
+            .is_some_and(|draft| draft.text == self.unfinished && draft.languages == active);
+        if self.unfinished.chars().count() >= MIN_DRAFT_CHARS && !drafted {
+            let text = self.unfinished.clone();
+            self.submit(active, text.clone(), Work::Draft(text));
+        }
+        changed
+    }
+
+    fn submit(&mut self, active: &[Language], text: String, work: Work) {
         let Some(worker) = &self.worker else { return };
-        let Some(segment) = self.queue.pop_front() else {
-            return;
-        };
         self.submitted += 1;
         worker.submit(Request {
             id: self.submitted,
             revision: self.revision,
             targets: active.to_vec(),
-            text: segment.text.clone(),
+            text,
         });
-        self.in_flight = Some((self.submitted, segment));
+        self.in_flight = Some((self.submitted, work));
     }
 
     fn idle(&self, active: &[Language]) -> bool {
         self.in_flight.is_none() && (self.queue.is_empty() || active.is_empty())
+    }
+}
+
+/// Adds `text` to a lane, keeping the lane's newest part.
+fn append(lane: &mut String, language: Language, text: &str) {
+    // Japanese and Chinese sentences follow each other without a space.
+    if !lane.is_empty() && !matches!(language, Language::Japanese | Language::Chinese) {
+        lane.push(' ');
+    }
+    lane.push_str(text.trim());
+    if lane.len() > MAX_LANE_BYTES {
+        *lane = bounded_tail(lane, MAX_LANE_BYTES).to_owned();
     }
 }
 
@@ -679,7 +773,7 @@ fn segment_end(text: &str, start: usize, end: usize, closed: bool) -> Option<usi
         let next = text[start + after..].chars().next();
         if (FULL_STOPS.contains(&mark) && !next.is_some_and(|next| CLOSERS.contains(&next)))
             || (SPACED_STOPS.contains(&mark)
-                && next.is_none_or(char::is_whitespace)
+                && next.map_or(closed, char::is_whitespace)
                 && !(mark == '.' && abbreviation(&span[..index])))
         {
             return Some(start + after);
@@ -723,9 +817,9 @@ impl Transcriber for LocalTranslation {
         // segments accepted here; drop them so they don't accumulate.
         self.speech.take_accepted();
         let mut result = self.consume(updates, &active);
-        self.dispatch(&active);
-        if translated && result.is_empty() {
-            result = self.update(CaptionStatus::Partial);
+        // The updates above already show what was collected.
+        if self.dispatch(&active) || (translated && result.is_empty()) {
+            result.extend(self.update(CaptionStatus::Partial));
         }
         Ok(result)
     }
@@ -877,7 +971,7 @@ mod tests {
         .unwrap();
         assert!(control.apply(TargetChange::Pause(Language::English)));
         assert!(adapter.reconcile().is_empty());
-        adapter.in_flight = Some((1, segment("spoken before the pause")));
+        adapter.in_flight = Some((1, Work::Accepted(segment("spoken before the pause"))));
         *adapter.worker.as_ref().unwrap().results.lock().unwrap() = Some(Response {
             id: 1,
             revision: 0,
@@ -885,6 +979,7 @@ mod tests {
                 language: Language::English,
                 text: "stale".into(),
             }],
+            requested: vec![Language::English],
             error: None,
             fatal: false,
         });
@@ -977,11 +1072,12 @@ for line in sys.stdin:
         .unwrap();
         control.apply(TargetChange::Pause(Language::English));
         adapter.reconcile();
-        adapter.in_flight = Some((1, segment("source speech")));
+        adapter.in_flight = Some((1, Work::Accepted(segment("source speech"))));
         *adapter.worker.as_ref().unwrap().results.lock().unwrap() = Some(Response {
             id: 1,
             revision: 0,
             targets: Vec::new(),
+            requested: vec![Language::English],
             error: Some("obsolete failure".into()),
             fatal: false,
         });
@@ -1218,6 +1314,7 @@ for line in sys.stdin:
                 "",
                 "",
                 "[雨が降っています。]",
+                // Too little of an unfinished sentence is stable for a draft.
                 "[雨が降っています。]",
                 "[雨が降っています。] [風も強いです。]",
                 "[雨が降っています。] [風も強いです。] [気をつけて下さいね。]",
@@ -1247,6 +1344,139 @@ for line in sys.stdin:
             ]
         );
         assert!(adapter.take_accepted().is_empty());
+        drop(adapter);
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn an_unfinished_sentence_has_a_draft_that_becomes_final_without_a_second_decode() {
+        let root = echo_root("draft");
+        let grown = |text: &str| vec![TranscriptUpdate::append_only(text).unwrap()];
+        let script = Script {
+            steps: [
+                grown("Hello"),
+                grown("Hello there"),
+                grown("Hello there."),
+                finalized("Hello there."),
+            ]
+            .into(),
+            last: Vec::new(),
+        };
+        let mut adapter = adapter(&root, script, english_control());
+        let mut seen = vec![String::new()];
+        for _ in 0..3 {
+            english(&adapter.push_audio(speech()).unwrap(), &mut seen);
+            settle(&mut adapter, &mut seen);
+        }
+        assert_eq!(seen, ["", "[Hello]", "[Hello there]", "[Hello there.]"]);
+        // A draft is not part of the transcript.
+        assert!(adapter.take_accepted().is_empty());
+        english(&adapter.push_audio(speech()).unwrap(), &mut seen);
+        assert!(idle(&adapter));
+        assert_eq!(seen.last().unwrap(), "[Hello there.]");
+        assert_eq!(adapter.take_accepted().len(), 2);
+        assert!(root.join("entered3").exists() && !root.join("entered4").exists());
+        drop(adapter);
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn pausing_drops_a_draft_and_an_accepted_sentence_goes_before_a_new_one() {
+        let root = echo_root("draft-order");
+        std::fs::write(root.join("hold1"), "").unwrap();
+        let grown = |text: &str| vec![TranscriptUpdate::append_only(text).unwrap()];
+        let script = Script {
+            steps: [grown("One two"), grown("One two three. Four five")].into(),
+            last: Vec::new(),
+        };
+        let control = english_control();
+        let mut adapter = adapter(&root, script, control.clone());
+        let mut seen = vec![String::new()];
+        for _ in 0..2 {
+            english(&adapter.push_audio(speech()).unwrap(), &mut seen);
+        }
+        std::fs::remove_file(root.join("hold1")).unwrap();
+        settle(&mut adapter, &mut seen);
+        assert_eq!(
+            seen,
+            [
+                "",
+                "[One two]",
+                "[One two three.]",
+                "[One two three.] [Four five]"
+            ]
+        );
+        control.apply(lcrt_core::TargetChange::Pause(Language::English));
+        adapter.reconcile();
+        english(&adapter.update(CaptionStatus::Partial), &mut seen);
+        assert_eq!(seen.last().unwrap(), "[One two three.] …");
+        drop(adapter);
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn a_lane_changes_language_while_speech_continues() {
+        let root = echo_root("change");
+        let script = Script {
+            steps: [finalized("一つ。"), finalized("二つ。")].into(),
+            last: Vec::new(),
+        };
+        let control = english_control();
+        let mut adapter = adapter(&root, script, control.clone());
+        let mut seen = vec![String::new()];
+        english(&adapter.push_audio(speech()).unwrap(), &mut seen);
+        settle(&mut adapter, &mut seen);
+        assert_eq!(seen.last().unwrap(), "[一つ。]");
+        assert!(control.apply(lcrt_core::TargetChange::Set(
+            lcrt_core::TranslationTargets::resolve(Some(Language::French), None, None),
+        )));
+        let mut french = vec![String::new()];
+        lane(
+            &adapter.push_audio(speech()).unwrap(),
+            Language::French,
+            &mut french,
+        );
+        while !idle(&adapter) {
+            lane(
+                &adapter.push_audio(chunk()).unwrap(),
+                Language::French,
+                &mut french,
+            );
+        }
+        assert_eq!(french, ["", "[二つ。]"]);
+        drop(adapter);
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn changing_one_lane_keeps_the_other_lanes_draft_on_screen() {
+        let root = echo_root("draft-change");
+        let script = Script {
+            steps: [vec![TranscriptUpdate::append_only("Hello there").unwrap()]].into(),
+            last: Vec::new(),
+        };
+        let control = english_control();
+        let mut adapter = adapter(&root, script, control.clone());
+        let mut seen = vec![String::new()];
+        english(&adapter.push_audio(speech()).unwrap(), &mut seen);
+        settle(&mut adapter, &mut seen);
+        std::fs::write(root.join("hold2"), "").unwrap();
+        control.apply(lcrt_core::TargetChange::Add(Language::French));
+        // The unfinished sentence is drafted again, now in both languages.
+        adapter.push_audio(chunk()).unwrap();
+        english(&adapter.update(CaptionStatus::Partial), &mut seen);
+        assert!(adapter.in_flight.is_some());
+        assert_eq!(seen, ["", "[Hello there]"]);
+        std::fs::remove_file(root.join("hold2")).unwrap();
+        settle(&mut adapter, &mut seen);
+        let mut french = vec![String::new()];
+        lane(
+            &adapter.update(CaptionStatus::Partial),
+            Language::French,
+            &mut french,
+        );
+        assert_eq!(french, ["", "[Hello there]"]);
+        assert_eq!(seen, ["", "[Hello there]"]);
         drop(adapter);
         std::fs::remove_dir_all(root).unwrap();
     }
@@ -1347,6 +1577,7 @@ for line in sys.stdin:
                 language: Language::English,
                 text: "[一度だけ。]".into(),
             }],
+            requested: vec![Language::English],
             error: None,
             fatal: false,
         });
@@ -1540,7 +1771,7 @@ for line in sys.stdin:
             },
             control.clone(),
         );
-        adapter.in_flight = Some((1, segment("waiting")));
+        adapter.in_flight = Some((1, Work::Accepted(segment("waiting"))));
         control.apply(TargetChange::Pause(Language::English));
         control.apply(TargetChange::Resume(Language::English));
         adapter.reconcile();
@@ -1548,6 +1779,7 @@ for line in sys.stdin:
             id: 1,
             revision: 0,
             targets: Vec::new(),
+            requested: Vec::new(),
             error: Some("restart failed".into()),
             fatal: true,
         });

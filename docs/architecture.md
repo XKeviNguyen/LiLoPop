@@ -71,7 +71,10 @@ flushing.
 
 Offline Translation wraps the selected speech adapter with an independent CPU
 worker. Source updates return immediately. Each accepted sentence is translated
-once, in order; one is in flight and at most eight wait. Live target changes
+in order; one is in flight and at most eight wait. While none waits, the stable
+start of the unfinished sentence gets a draft translation at the end of the
+lane. The accepted translation replaces it; if the draft already covered the
+whole sentence it is accepted as it is. Drafts never reach caption history. Live target changes
 use the existing target control and revision numbers to discard results from
 before a pause, removal, or resume.
 

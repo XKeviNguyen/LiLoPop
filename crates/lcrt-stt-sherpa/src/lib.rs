@@ -94,13 +94,12 @@ impl Utterance {
         if text.is_empty() || text == self.current {
             return Ok(None);
         }
-        // Greedy streaming decoding only appends, so text already shown is
-        // stable and its complete sentences can be translated at once.
-        let update = match text.strip_prefix(self.current.as_str()) {
-            Some(added) if !added.trim().is_empty() => {
-                TranscriptUpdate::incremental(self.current.as_str(), added)
-            }
-            _ => TranscriptUpdate::partial(text),
+        // Greedy streaming decoding only appends, so all of the text is
+        // stable and can be translated at once.
+        let update = if text.starts_with(self.current.as_str()) {
+            TranscriptUpdate::append_only(text)
+        } else {
+            TranscriptUpdate::partial(text)
         };
         self.current = text.to_owned();
         update
@@ -414,13 +413,13 @@ mod tests {
     }
 
     #[test]
-    fn text_already_shown_is_stable_so_its_sentences_can_be_translated() {
+    fn appended_text_is_stable_so_it_can_be_translated_at_once() {
         let mut utterance = Utterance::default();
         let first = utterance.partial("Xin chào.").unwrap().unwrap();
-        assert_eq!(first.stable_text(), "");
+        assert_eq!(first.stable_text(), "Xin chào.");
         let second = utterance.partial("Xin chào. Tôi là").unwrap().unwrap();
         assert_eq!(second.text(), "Xin chào. Tôi là");
-        assert_eq!(second.stable_text(), "Xin chào.");
+        assert_eq!(second.stable_text(), "Xin chào. Tôi là");
         // A hypothesis that was rewritten after all promises nothing.
         let revised = utterance.partial("Chào bạn").unwrap().unwrap();
         assert_eq!(revised.stable_text(), "");

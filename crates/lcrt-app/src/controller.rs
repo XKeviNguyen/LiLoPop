@@ -496,9 +496,15 @@ impl Controller {
             ..
         }) = &self.state
         {
-            if let (Some(source), TargetChange::Add(target)) = (offline_source, change)
-                && !supports(*source, target)
-            {
+            let before = control.targets();
+            let refused = offline_source.is_some_and(|source| match change {
+                TargetChange::Add(target) => !supports(source, target),
+                TargetChange::Set(targets) => {
+                    targets.iter().any(|target| !supports(source, target))
+                }
+                _ => false,
+            });
+            if refused {
                 notify_ui(self.sink.show_error(UNSUPPORTED));
                 if let Some(targets) = control.targets() {
                     notify_ui(self.sink.set_session_targets(targets));
@@ -507,8 +513,10 @@ impl Controller {
             }
             if !control.apply(change) {
                 warn!(?change, "a translation target change was refused");
-            } else if let TargetChange::Remove(language) = change {
-                failures.retire(language, &self.sink);
+            } else if let (Some(before), Some(after)) = (before, control.targets()) {
+                for removed in before.iter().filter(|target| !after.contains(*target)) {
+                    failures.retire(removed, &self.sink);
+                }
             }
             // The window shows the session's targets as this reports them,
             // whatever it showed while the change was on its way.

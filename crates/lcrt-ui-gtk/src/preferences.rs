@@ -374,8 +374,8 @@ impl TranslationRows {
             .title("Translation")
             .description(
                 "Choose lanes with the language chips next to Start, also while captions run: \
-                 click a chip to show or hide its lane, open its menu to pause or remove a \
-                 language, and use + to add one. Up to two translation languages; each is its \
+                 click a chip to show or hide its lane, open its menu to change, pause or \
+                 remove its language, and use + to add one. Up to two translation languages; each is its \
                  own session, and API charges apply for each.",
             )
             .build();

@@ -9,8 +9,8 @@ use std::{
 use gtk::{gdk, glib, prelude::*};
 use gtk4_layer_shell::{Edge, KeyboardMode, Layer, LayerShell};
 use lcrt_core::{
-    AppearancePreferences, AudioSourceDescriptor, Language, LanguageSelection, Preferences,
-    ProcessingMode, SessionOptions, TargetChange, TargetStatus, TranslationTargets,
+    AppearancePreferences, AudioSourceDescriptor, CaptionLane, Language, LanguageSelection,
+    Preferences, ProcessingMode, SessionOptions, TargetChange, TargetStatus, TranslationTargets,
 };
 use libadwaita as adw;
 use tracing::{debug, info};
@@ -19,7 +19,7 @@ use crate::{
     CaptionUiAction, CredentialView, GtkCaptionReceiver, HistoryStatus,
     captions::{CaptionViews, Vocabulary},
     history::HistoryWindow,
-    lane_controls::{LaneAction, LaneControls},
+    lane_controls::{LaneAction, LaneControls, changed_targets},
     preferences::{PreferencesShared, PreferencesWindow},
     presentation::{
         SessionPhase, active_status, caption_css, lane_layout, merge_target_statuses,
@@ -507,9 +507,8 @@ impl CaptionWindow {
         if let Some(lanes) = self.lanes.get() {
             lanes.update(
                 &layout,
-                &options
-                    .translation_targets
-                    .addable(options.spoken_language.language()),
+                options.translation_targets,
+                options.spoken_language,
                 // Pausing reaches only a running session: a replacement that
                 // is still starting would open every target again.
                 self.phase.get() == SessionPhase::Running,
@@ -552,10 +551,14 @@ impl CaptionWindow {
     /// [`TargetChange`], which opens or closes that target's session only.
     fn lane_action(self: &Rc<Self>, action: LaneAction) {
         let running = self.session_running();
-        let spoken = self.preferences.borrow().general.spoken_language.language();
+        let selection = self.preferences.borrow().general.spoken_language;
+        let spoken = selection.language();
         let current = self.current_targets();
         if self.phase.get() == SessionPhase::Starting
-            && matches!(action, LaneAction::Add(_) | LaneAction::Remove(_))
+            && matches!(
+                action,
+                LaneAction::Add(_) | LaneAction::Remove(_) | LaneAction::Change(..)
+            )
         {
             return;
         }
@@ -573,14 +576,27 @@ impl CaptionWindow {
             LaneAction::Remove(language) => current
                 .without(language)
                 .map(|targets| (targets, TargetChange::Remove(language))),
+            LaneAction::Change(lane, language) => {
+                changed_targets(current, lane, language, selection)
+                    .map(|targets| (targets, TargetChange::Set(targets)))
+            }
+            LaneAction::Speak(spoken) => {
+                self.speak(spoken);
+                return;
+            }
             LaneAction::Pause(language) if self.phase.get() == SessionPhase::Running => {
-                self.send_target_change(TargetChange::Pause(language), Some(TargetStatus::Paused));
+                self.send_pause_change(
+                    TargetChange::Pause(language),
+                    language,
+                    TargetStatus::Paused,
+                );
                 return;
             }
             LaneAction::Resume(language) if self.phase.get() == SessionPhase::Running => {
-                self.send_target_change(
+                self.send_pause_change(
                     TargetChange::Resume(language),
-                    Some(TargetStatus::Connecting),
+                    language,
+                    TargetStatus::Connecting,
                 );
                 return;
             }
@@ -590,46 +606,66 @@ impl CaptionWindow {
             return;
         };
         if running {
-            let expected =
-                matches!(change, TargetChange::Add(_)).then_some(TargetStatus::Connecting);
             // Unsent, the change is not shown or remembered: the window
             // must not show a lane the session doesn't have.
-            if !self.send_target_change(change, expected) {
+            if !self.send(CaptionUiAction::ChangeTarget(change)) {
                 return;
             }
             if let Some(session) = self.session.borrow_mut().as_mut() {
                 session.translation_targets = targets;
             }
+            let mut statuses = self.target_statuses.borrow_mut();
+            statuses.retain(|(target, _)| targets.contains(*target));
+            let added = targets.iter().filter(|target| !current.contains(*target));
+            statuses.extend(added.map(|target| (target, TargetStatus::Connecting)));
+            drop(statuses);
+            self.refresh_lanes();
+            self.refresh_translation_status();
         }
         self.shared.change(|preferences| {
             preferences
                 .general
                 .set_translation_targets(Some(targets.first()), targets.second());
+            // Its chip stays, so one click shows the original again.
+            if let LaneAction::Change(CaptionLane::Source, _) = action {
+                preferences
+                    .general
+                    .set_lane_visible(CaptionLane::Source, false);
+            }
         });
     }
 
-    /// Sends a live target change and shows `expected` on its lane until
-    /// the session reports otherwise; a removed lane has none.
-    /// Returns false when the change could not be sent.
-    fn send_target_change(
+    /// Names the spoken language. Online Translation only labels the source
+    /// lane with it; offline speech recognition restarts for it.
+    fn speak(self: &Rc<Self>, spoken: LanguageSelection) {
+        self.shared.change(|preferences| {
+            let targets = preferences.general.translation_targets();
+            preferences.general.spoken_language = spoken;
+            preferences
+                .general
+                .set_translation_targets(Some(targets.first()), targets.second());
+        });
+        self.sync_language();
+        self.controls_changed();
+    }
+
+    /// Pauses or resumes `language`'s lane and shows `expected` on it until
+    /// the session reports otherwise.
+    fn send_pause_change(
         self: &Rc<Self>,
         change: TargetChange,
-        expected: Option<TargetStatus>,
-    ) -> bool {
-        let (TargetChange::Add(language)
-        | TargetChange::Remove(language)
-        | TargetChange::Pause(language)
-        | TargetChange::Resume(language)) = change;
+        language: Language,
+        expected: TargetStatus,
+    ) {
         if !self.send(CaptionUiAction::ChangeTarget(change)) {
-            return false;
+            return;
         }
         let mut statuses = self.target_statuses.borrow_mut();
         statuses.retain(|(target, _)| *target != language);
-        statuses.extend(expected.map(|status| (language, status)));
+        statuses.push((language, expected));
         drop(statuses);
         self.refresh_lanes();
         self.refresh_translation_status();
-        true
     }
 
     fn refresh_start_button(&self) {

@@ -60,8 +60,22 @@ have exactly one translation.
 | 2 | ZH→EN, Auto(ES)→VI | 2 of 2 pass | 1.0–1.1 s |
 | 4, with two busy loops | EN→VI, VI→EN | 2 of 2 pass | 1.2–1.3 s |
 
-The first translation came 8.5–21 s after the start, because it waits for the
-end of the first sentence. With four translation threads instead of two, it
+These runs translated finished sentences only, so the first translation came
+8.5–21 s after the start. Unfinished sentences are now drafted as well. Same
+speech, one session at a time on four CPUs, all passing:
+
+| Pair | First translation before | Now |
+| --- | --- | --- |
+| EN→VI | 8.5 s | 3.0 s |
+| VI→JA | 14.3 s | 2.9 s |
+| JA→EN | 14.9 s | 4.1 s |
+| VI→EN | 15.0 s (busy CPU) | 2.8 s |
+| Auto (KO)→EN | 13.0 s | 2.9 s |
+
+After that the translation was refreshed every 1–3 s in most places; the
+longest gap was 9.6 s (JA→EN).
+
+With four translation threads instead of two, it
 took 31 s instead of 9 s on the busy CPU, so the worker uses two.
 
 ## The application
@@ -71,6 +85,10 @@ took 31 s instead of 9 s on the busy CPU, so the worker uses two.
   A development build did the same for Auto→JA.
 - Both runs were traced: neither the app, the worker nor the engine opened an
   Internet socket. No process was left afterwards.
+- With real mouse clicks on that display: Start (listening after 2.6 s), the
+  original lane replaced by Japanese and English changed to French during
+  speech, the original shown again, and Stop (5.2 s with two languages). The
+  saved history held every sentence and translation, with no gap.
 - Peak memory: app 1.15 GB, translation engine 1.31 GB (1.1 GB of it is the
   mapped model file).
 - The package is 1.57 GB (1.9 GB installed).
@@ -78,7 +96,6 @@ took 31 s instead of 9 s on the busy CPU, so the worker uses two.
 ## Not verified
 
 - Real conversations, accents, music, several speakers, microphones.
-- Start and Stop by mouse, and saved history of a full session, in the window.
 - A computer with 4 GB of memory or less, or a slow disk. CPU limits above are
   affinity on a fast processor, not old hardware.
 - Installation on another computer, and CI.

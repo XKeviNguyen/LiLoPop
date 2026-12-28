@@ -133,9 +133,9 @@ X11). Ubuntu ARM64 and Windows 10/11 are portability targets.
 | Online Captions | OpenAI realtime transcription | The same eight languages, or Auto | Your OpenAI key and internet |
 | Online Translation | OpenAI realtime translation | One or two targets from the eight languages | Your OpenAI key and internet; charged per target |
 
-Offline translation shows the source immediately and translates each accepted
-sentence once, in order, in a separate CPU worker, so a translation you have
-read never changes under you. It never downloads at runtime or silently falls
+Offline translation shows the source immediately. A separate CPU worker drafts
+the sentence being spoken every few seconds and settles it when the sentence
+ends; a finished sentence never changes under you. It never downloads at runtime or silently falls
 back online. Every pair is translated directly, not through English.
 
 Each session uses exactly one backend. LILOPOP never switches to another backend
@@ -171,7 +171,8 @@ Next to Start, a **language chip** stands for each lane, such as
 | Do this | And this happens |
 | --- | --- |
 | Click a chip | Its lane is hidden or shown again. Hiding only changes what you see: the lane keeps translating, so showing it again is instant. A hidden lane's chip stays, dimmed. At least one lane always stays visible. |
-| Open a chip's menu (its arrow) | **Pause translation** closes that language's session, so it stops costing anything, and keeps its text; **Resume translation** opens it again from the live audio. **Remove language** drops the lane. The other lanes keep running. |
+| Open a chip's menu (its arrow) | Lists the languages its lane can **change to**, at once and in place. **Pause translation** stops that language, so online it stops costing anything, and keeps its text; **Resume translation** continues from the live audio. **Remove language** drops the lane. The other lanes keep running. |
+| Open the original lane's menu | **Replace with translation** shows another language where the original was; click the dimmed chip to see the original again. With two translation languages, remove one first. **Spoken language** names what is being spoken. |
 | Click **+** | Lists the languages you can add. The new lane shows **Connecting…** and then translates from the live audio. The other lanes are not restarted. With two translation languages, + is disabled. |
 
 While a session is still starting, the chips only show and hide lanes; the
@@ -442,8 +443,9 @@ The portable core and its adapter boundaries are described in
 - **Offline Translation needs about 2.5 GB of free memory** and a 4-core CPU
   to keep up comfortably; it is not suited to a 2 GB computer. When it falls
   behind, it skips the oldest waiting sentence and marks the gap with "…".
-- **Offline Translation follows sentences,** so a phrase appears in
-  translation once its sentence ends or the speaker pauses. Its quality
+- **Offline Translation drafts unfinished sentences,** so the end of a lane
+  can change until its sentence is complete. The first words appear about 3 to
+  4 s after they are spoken, later with two translation languages. Its quality
   follows the captions: when speech is misheard, the translation is wrong
   too. A local worker error ends the session with a clear message;
   Stop/Start retries it.

@@ -206,6 +206,30 @@ impl TranslationTargets {
         )
     }
 
+    /// These targets with `language` in front, for a lane that takes the
+    /// source lane's place, or `None` when [`Self::with_added`] refuses it.
+    pub fn with_leading(self, language: Language, source: Option<Language>) -> Option<Self> {
+        self.with_added(language, source).map(|_| Self {
+            first: language,
+            second: Some(self.first),
+        })
+    }
+
+    /// These targets with `new` in the place of `old`, or `None` when `old`
+    /// is not a target, or `new` already is one or is the spoken language.
+    pub fn with_replaced(
+        self,
+        old: Language,
+        new: Language,
+        source: Option<Language>,
+    ) -> Option<Self> {
+        let swap = |target| if target == old { new } else { target };
+        (self.contains(old) && !self.contains(new) && Some(new) != source).then(|| Self {
+            first: swap(self.first),
+            second: self.second.map(swap),
+        })
+    }
+
     /// These targets without `language`, or `None` when it is not a target
     /// or is the only one: a translation session always has a target.
     pub fn without(self, language: Language) -> Option<Self> {
@@ -285,6 +309,8 @@ pub enum TargetChange {
     Add(Language),
     /// Stop translating into a language and drop its lane.
     Remove(Language),
+    /// Translate into exactly these. Targets that stay go on undisturbed.
+    Set(TranslationTargets),
     /// Close a target's session, keeping its lane and text.
     Pause(Language),
     /// Open a paused or failed target's session again.
