@@ -467,11 +467,18 @@ impl LocalTranslation {
 
     /// Publishes the in-flight translation, at most once.
     fn collect(&mut self) -> Result<bool, TranscriptionError> {
-        let Some(response) = self
-            .worker
-            .as_ref()
-            .and_then(|worker| worker.results.lock().expect("MT result mutex").take())
-        else {
+        let Some(worker) = &self.worker else {
+            return Ok(false);
+        };
+        // Asked before looking for its answer, which it may give last.
+        let ended = worker.thread.as_ref().is_none_or(JoinHandle::is_finished);
+        let response = worker.results.lock().expect("MT result mutex").take();
+        let Some(response) = response else {
+            if ended && self.in_flight.is_some() {
+                return Err(TranscriptionError::new(
+                    "Local translation stopped unexpectedly. Stop and start again.",
+                ));
+            }
             return Ok(false);
         };
         // A result for no outstanding request, such as a duplicate.
@@ -1134,6 +1141,38 @@ for line in sys.stdin:
                 .unwrap()
                 .original,
             "source speech"
+        );
+        drop(adapter);
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn a_crashed_translation_worker_ends_the_session_with_an_error() {
+        let root = fixture("crashed");
+        let mut adapter = LocalTranslation::new(
+            Box::new(Speech),
+            Some(Language::Japanese),
+            english_control(),
+            &root,
+            Arc::new(|_, _| {}),
+        )
+        .unwrap();
+        let worker = adapter.worker.as_mut().unwrap();
+        // End the real thread, and leave one that is over without an answer.
+        worker.pending.stopped.store(true, Ordering::Release);
+        worker.pending.changed.notify_one();
+        worker.thread.take().unwrap().join().unwrap();
+        let crashed = thread::spawn(|| {});
+        while !crashed.is_finished() {
+            thread::yield_now();
+        }
+        worker.thread = Some(crashed);
+        assert!(!adapter.collect().unwrap(), "nothing was asked of it yet");
+        adapter.in_flight = Some((1, Work::Accepted(segment("source speech"))));
+        let error = adapter.collect().unwrap_err();
+        assert!(
+            error.to_string().contains("stopped unexpectedly"),
+            "{error}"
         );
         drop(adapter);
         std::fs::remove_dir_all(root).unwrap();

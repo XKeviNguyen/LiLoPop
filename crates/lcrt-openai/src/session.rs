@@ -242,7 +242,18 @@ impl OnlineSession {
                     self.finished = true;
                     break;
                 }
-                Err(TryRecvError::Empty | TryRecvError::Disconnected) => break,
+                Err(TryRecvError::Empty) => break,
+                Err(TryRecvError::Disconnected) => {
+                    // The worker says how it ended, so silence is a crash.
+                    // Captions that came before it are delivered first.
+                    if !self.finished && updates.is_empty() {
+                        self.finished = true;
+                        return Err(TranscriptionError::new(
+                            "The online session stopped unexpectedly. Start captions again.",
+                        ));
+                    }
+                    break;
+                }
             }
         }
         Ok(updates)
@@ -364,7 +375,10 @@ impl OnlineSession {
                     self.finished = true;
                     return Err(session_error(&error));
                 }
-                Ok(WorkerEvent::Done) | Err(RecvTimeoutError::Disconnected) => {
+                Ok(WorkerEvent::Done) => self.finished = true,
+                Err(RecvTimeoutError::Disconnected) => {
+                    // Like a missed deadline: keep what was received.
+                    warn!("online session stopped unexpectedly while finishing");
                     self.finished = true;
                 }
                 Err(RecvTimeoutError::Timeout) => {}
@@ -696,6 +710,8 @@ pub(crate) mod tests {
         Hold(std::sync::mpsc::Receiver<()>, Box<Script>),
         /// Every send takes this long (a slow uplink), then the inner script.
         Slow(Duration, Box<Script>),
+        /// The session's worker panics.
+        Crash,
         /// Replies to each client message whose type matches with the given
         /// server events; sends `on_open` first; then optionally breaks.
         Serve {
@@ -765,6 +781,7 @@ pub(crate) mod tests {
             };
             match script {
                 Script::Refuse(error) => Err(error),
+                Script::Crash => panic!("scripted crash"),
                 Script::Hold(..) | Script::Slow(..) => unreachable!("wrappers are not nested"),
                 Script::Serve {
                     on_open,
@@ -1135,6 +1152,25 @@ pub(crate) mod tests {
         assert!(updates.iter().any(|u| u.text().contains("Last words.")));
         let error = session.push_audio(silence(0.1)).unwrap_err();
         assert!(error.to_string().contains("rejected the request"));
+    }
+
+    #[test]
+    fn a_crashed_worker_ends_the_session_with_an_error() {
+        let (connector, _) = FakeConnector::new(vec![Script::Crash]);
+        let mut session = start_translation(connector);
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let error = loop {
+            match session.push_audio(silence(0.1)) {
+                Ok(_) => assert!(Instant::now() < deadline, "the crash was never reported"),
+                Err(error) => break error,
+            }
+            thread::sleep(Duration::from_millis(2));
+        };
+        assert!(
+            error.to_string().contains("stopped unexpectedly"),
+            "{error}"
+        );
+        assert!(session.push_audio(silence(0.1)).is_err());
     }
 
     #[test]
