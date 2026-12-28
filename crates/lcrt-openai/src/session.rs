@@ -747,6 +747,9 @@ pub(crate) mod tests {
         }
     }
 
+    /// A server event on which the session's worker panics.
+    const CRASH: &str = "crash";
+
     struct FakeTransport {
         inbox: VecDeque<String>,
         replies: Vec<(&'static str, Vec<String>)>,
@@ -830,6 +833,7 @@ pub(crate) mod tests {
 
         fn receive(&mut self, timeout: Duration) -> Result<Option<String>, TransportError> {
             match self.inbox.pop_front() {
+                Some(event) if event == CRASH => panic!("scripted crash"),
                 Some(event) => Ok(Some(event)),
                 None => {
                     thread::sleep(timeout.min(Duration::from_millis(2)));
@@ -1171,6 +1175,36 @@ pub(crate) mod tests {
             "{error}"
         );
         assert!(session.push_audio(silence(0.1)).is_err());
+    }
+
+    #[test]
+    fn captions_before_a_crash_are_kept() {
+        let (connector, _) = FakeConnector::new(vec![Script::Serve {
+            on_open: vec![created()],
+            replies: vec![(
+                "session.update",
+                vec![translated_delta("Last words."), CRASH.to_owned()],
+            )],
+            break_after_messages: None,
+        }]);
+        let mut session = start_translation(connector);
+        thread::sleep(Duration::from_millis(100));
+        let updates = session.push_audio(silence(0.1)).unwrap();
+        assert!(updates.iter().any(|u| u.text().contains("Last words.")));
+        assert!(session.push_audio(silence(0.1)).is_err());
+
+        // While stopping, the text is worth more than the error.
+        let (connector, _) = FakeConnector::new(vec![Script::Serve {
+            on_open: vec![created()],
+            replies: vec![(
+                "session.close",
+                vec![translated_delta("Last words."), CRASH.to_owned()],
+            )],
+            break_after_messages: None,
+        }]);
+        let mut session = start_translation(connector);
+        let updates = session.finish().unwrap();
+        assert!(updates.iter().any(|u| u.text().contains("Last words.")));
     }
 
     #[test]

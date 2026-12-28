@@ -15,7 +15,7 @@ Branch `fix/session-state-bugs`, from `develop` after 2.1.0 (PR #42 brought
 - **Not a bug after all:** the window is `Running` while the model loads. That
   phase means the controller has the session, which live chip changes need; only
   its comment was wrong.
-- **Verified:** fmt, clippy, 353 workspace tests (each new test failed first),
+- **Verified:** fmt, clippy, 355 workspace tests (each fix has a test that failed first),
   packaging tests. On a virtual display with real speech, installed 2.1.0 went
   "Stopping…" → "Final" → "Stopped" and lost the history error after a good
   save; the fixed release build did neither. The two crashes, "Loading history…"

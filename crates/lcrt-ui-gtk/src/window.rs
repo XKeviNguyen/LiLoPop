@@ -1044,7 +1044,6 @@ impl CaptionWindow {
                 if let Some(options) = presentation.started {
                     // The controller says what actually started.
                     *this.session.borrow_mut() = Some(options);
-                    this.set_banner(this.banner.get().session_started());
                 }
                 if let Some(targets) = presentation.session_targets {
                     if let Some(session) = this.session.borrow_mut().as_mut() {
@@ -1106,6 +1105,9 @@ impl CaptionWindow {
                 if lanes_changed {
                     this.refresh_translation_status();
                 }
+            }
+            if update.session_started {
+                this.set_banner(this.banner.get().session_started());
             }
             if let Some(error) = update.error {
                 match error {
