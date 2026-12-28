@@ -65,6 +65,13 @@ impl TranscriptUpdate {
         Self::new(text, CaptionStatus::Final, stable_prefix_len)
     }
 
+    /// Creates a partial result that later ones only extend.
+    pub fn append_only(text: impl Into<String>) -> Result<Self, TranscriptUpdateError> {
+        let text = text.into();
+        let stable_prefix_len = text.len();
+        Self::new(text, CaptionStatus::Partial, stable_prefix_len)
+    }
+
     /// Creates a partial result with a stable prefix and replaceable tail.
     ///
     /// This lets rolling-window transcribers retain accepted text while still

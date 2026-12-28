@@ -33,11 +33,13 @@ print(next(p["version"] for p in json.load(sys.stdin)["packages"] if p["name"] =
 architecture="$(dpkg --print-architecture)"
 export SOURCE_DATE_EPOCH="${SOURCE_DATE_EPOCH:-$(git log -1 --format=%ct)}"
 
+native_root="$(realpath -m -- "${LCRT_SHERPA_NATIVE_ROOT:-${repo_root}/target/sherpa-native}")"
+scripts/build-sherpa-native.sh "${native_root}"
+export SHERPA_ONNX_LIB_DIR="${native_root}/install/lib"
 cargo build --locked --release -p lcrt-app
 model_cache="$(realpath -m -- "${LCRT_MODEL_CACHE:-${repo_root}/target/share/lcrt/models}")"
 python3 scripts/fetch-models.py "${model_cache}"
 python3 scripts/prepare-translation.py
-python_abi="$(python3 -c 'import sys; print(f"{sys.version_info.major}.{sys.version_info.minor}")')"
 
 work_dir="$(mktemp -d)"
 trap 'rm -rf -- "${work_dir}"' EXIT
@@ -47,6 +49,29 @@ umask 022
 
 install -Dm755 target/release/lcrt "${stage}/usr/bin/lcrt"
 strip --strip-unneeded "${stage}/usr/bin/lcrt"
+for library in libsherpa-onnx-c-api.so libonnxruntime.so; do
+  install -Dm755 "${SHERPA_ONNX_LIB_DIR}/${library}" "${stage}/usr/lib/lcrt/${library}"
+  strip --strip-unneeded "${stage}/usr/lib/lcrt/${library}"
+done
+native_docs="${doc_dir}/streaming-native"
+mkdir -p "${native_docs}"
+install -m644 packaging/native/runtime.json "${native_docs}/"
+install -m644 packaging/licenses/streaming-Apache-2.0.txt "${native_docs}/"
+install -m644 packaging/licenses/streaming-NOTICE.txt "${native_docs}/"
+native_revision="$(python3 -c 'import json; print(json.load(open("packaging/native/runtime.json"))["source_revision"])')"
+native_source="${native_root}/sherpa-onnx-${native_revision}"
+install -Dm644 "${native_source}/LICENSE" "${native_docs}/sherpa/LICENSE"
+for dependency in "${native_root}"/build/_deps/*-src; do
+  name="$(basename "${dependency}")"
+  for notice in "${dependency}"/LICENSE* "${dependency}"/COPYING* "${dependency}"/NOTICE* "${dependency}"/*Notices*; do
+    if [[ -f "${notice}" ]]; then
+      install -Dm644 "${notice}" "${native_docs}/${name}/$(basename "${notice}")"
+    elif [[ -d "${notice}" ]]; then
+      mkdir -p "${native_docs}/${name}"
+      cp -a "${notice}" "${native_docs}/${name}/"
+    fi
+  done
+done
 install -Dm644 "packaging/linux/${APP_ID}.desktop" \
   "${stage}/usr/share/applications/${APP_ID}.desktop"
 install -Dm644 "packaging/linux/${APP_ID}.metainfo.xml" \
@@ -74,10 +99,8 @@ prepare = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(prepare)
 prepare.stage_bundle(Path('target/share/lcrt/translation'), Path(sys.argv[1]))
 PYTHON
-find "${stage}/usr/share/lcrt/translation" -type d -name __pycache__ -prune -exec rm -rf {} +
-install -Dm644 packaging/licenses/opus-CC-BY-4.0.txt "${doc_dir}/opus-CC-BY-4.0.txt"
+translation_engine="${stage}/usr/share/lcrt/translation/engine"
 install -Dm644 packaging/translation-models.json "${doc_dir}/translation-models.json"
-install -Dm644 packaging/translation-runtime.json "${doc_dir}/translation-runtime.json"
 install -Dm644 README.md "${doc_dir}/README.md"
 install -Dm644 docs/PRIVACY.md "${doc_dir}/PRIVACY.md"
 
@@ -105,25 +128,30 @@ for model in json.load(open('packaging/models.json'))['models']:
     print(f" SHA-256: {model['sha256']}")
     for line in open(model['license_file']).read().rstrip().splitlines():
         print(' ' + (line or '.'))
-for model in json.load(open('packaging/translation-models.json'))['models']:
-    print(f"\nFiles: usr/share/lcrt/translation/{model['pair']}/*")
-    print(f"Copyright: {model['copyright']}")
-    print(f"License: {model['license']}")
-    print(f"Comment: {model['url']}; SHA-256: {model['sha256']}")
-    for line in open('packaging/licenses/opus-CC-BY-4.0.txt').read().rstrip().splitlines():
+for item in json.load(open('packaging/translation-models.json')).values():
+    print(f"\nFiles: usr/share/lcrt/translation/{item['destination']}*")
+    print(f"Copyright: {item['copyright']}")
+    print(f"License: {item['license']}")
+    print(f"Comment: {item['purpose']}.")
+    print(f" Source: {item['url']}")
+    print(f" SHA-256: {item['sha256']}")
+    for line in open(item['license_file']).read().rstrip().splitlines():
         print(' ' + (line or '.'))
-print("\nComment: Runtime wheel pins are recorded in translation-runtime.json.")
-print(" Runtime copyrights and licenses are included under usr/share/lcrt/translation/runtime.")
 MODELS
 } >"${doc_dir}/copyright"
 chmod 644 "${doc_dir}/copyright"
 
 # dpkg-shlibdeps reads package names from a debian/control file.
+# The translation engine's own libraries belong to no package, hence
+# --ignore-missing-info.
 mkdir -p "${work_dir}/shlibs/debian"
 printf 'Source: %s\n\nPackage: %s\nArchitecture: any\n' "${PACKAGE}" "${PACKAGE}" \
   >"${work_dir}/shlibs/debian/control"
 depends="$(cd "${work_dir}/shlibs" &&
-  dpkg-shlibdeps -O "${stage}/usr/bin/lcrt" 2>/dev/null |
+  dpkg-shlibdeps -O --ignore-missing-info -l"${stage}/usr/lib/lcrt" -x"${PACKAGE}" \
+    "${stage}/usr/bin/lcrt" "${stage}/usr/lib/lcrt/libsherpa-onnx-c-api.so" \
+    "${stage}/usr/lib/lcrt/libonnxruntime.so" \
+    -l"${translation_engine}" "${translation_engine}"/* 2>/dev/null |
   sed -n 's/^shlibs:Depends=//p')"
 test -n "${depends}"
 
@@ -135,7 +163,7 @@ Version: ${version}
 Architecture: ${architecture}
 Maintainer: LILOPOP contributors <lcrt@users.noreply.github.com>
 Installed-Size: ${installed_size}
-Depends: ${depends}, python${python_abi}
+Depends: ${depends}, python3
 Recommends: pipewire, gnome-keyring
 Section: sound
 Priority: optional
@@ -143,11 +171,11 @@ Homepage: https://github.com/hoangnguyen7474/lcrt
 Description: LILOPOP live captions and offline translation
  LILOPOP shows real-time captions for system audio or a microphone.
  Offline Captions work right after installation with the included
- multilingual speech model (Whisper Tiny); audio stays on the device.
+ streaming speech model, in eight languages; audio stays on the device.
  Online Captions, Online Translation and vocabulary explanations use
  the user's own OpenAI API key, stored in the desktop keyring, and stream
  audio or selected text to OpenAI only while in use. API charges may apply.
- Offline Translation runs locally for Japanese↔English and Vietnamese↔English.
+ Offline Translation runs locally between any two of those languages.
  LILOPOP has no telemetry.
 CONTROL
 
