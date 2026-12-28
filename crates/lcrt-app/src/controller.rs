@@ -207,7 +207,7 @@ struct PipelineSession {
     /// Whether this active session processes audio locally.
     offline: bool,
     /// A fixed spoken language restricts local live additions to shipped pairs.
-    offline_source: Option<Language>,
+    offline_source: Option<Option<Language>>,
     /// Its targets whose session failed, shown in the error banner.
     failures: LaneFailures,
 }
@@ -314,7 +314,7 @@ enum Backend {
         /// The model was chosen in Settings, not built in or given for
         /// this run.
         custom_model: bool,
-        translation: Option<(Language, TargetControl)>,
+        translation: Option<(Option<Language>, TargetControl)>,
     },
     Online {
         key: ApiKey,
@@ -618,10 +618,7 @@ impl Controller {
                 )
                 .map_err(|problem| (problem.message(), problem.needs_settings()))?;
                 let translation = if options.mode == ProcessingMode::OfflineTranslation {
-                    let source = options
-                        .spoken_language
-                        .language()
-                        .ok_or((UNSUPPORTED, false))?;
+                    let source = options.spoken_language.language();
                     if options
                         .translation_targets
                         .iter()

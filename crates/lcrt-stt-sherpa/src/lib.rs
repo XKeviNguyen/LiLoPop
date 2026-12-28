@@ -61,6 +61,18 @@ fn verify(path: &Path, size: u64, expected: &str) -> Result<(), TranscriptionErr
     Ok(())
 }
 
+/// The engine's text removes every space between CJK characters. That is right
+/// for Chinese and Japanese, but Korean separates its words with spaces, so
+/// Korean is read from the tokens, which still have them.
+fn spoken_text(text: String, tokens: &[String]) -> String {
+    if text.chars().any(|c| ('\u{ac00}'..='\u{d7a3}').contains(&c)) {
+        let words = tokens.concat();
+        words.split_whitespace().collect::<Vec<_>>().join(" ")
+    } else {
+        text
+    }
+}
+
 /// The current utterance: partials extend the hypothesis; endpoints commit it.
 #[derive(Default)]
 struct Utterance {
@@ -200,7 +212,8 @@ impl StreamingTranscriber {
                     "The streaming speech engine could not read a result. Restart captions.",
                 )
             })?;
-            if let Some(update) = self.utterance.partial(&result.text)? {
+            let text = spoken_text(result.text, &result.tokens);
+            if let Some(update) = self.utterance.partial(&text)? {
                 updates.push(update);
             }
             if endpoint && self.recognizer.is_endpoint(&self.stream) {
@@ -338,6 +351,27 @@ mod tests {
         assert_eq!(
             utterance.partial("một dự án mới").unwrap().unwrap().text(),
             "một dự án mới"
+        );
+    }
+
+    #[test]
+    fn korean_keeps_its_word_spaces_and_other_languages_keep_the_engine_text() {
+        let tokens = |list: &[&str]| list.iter().map(|t| (*t).to_owned()).collect::<Vec<_>>();
+        assert_eq!(
+            spoken_text(
+                "이제과학적데이터가".into(),
+                &tokens(&[
+                    " 이제", " ", "과", "학", "적", " ", "데", "이", "터", "가", " "
+                ]),
+            ),
+            "이제 과학적 데이터가"
+        );
+        assert_eq!(
+            spoken_text(
+                "多くの場合、".into(),
+                &tokens(&[" ", "多", "く", "の", " ", "場", "合", "、"])
+            ),
+            "多くの場合、"
         );
     }
 

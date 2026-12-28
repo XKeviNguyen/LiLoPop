@@ -69,38 +69,40 @@ flushing.
 
 ### Local translation
 
-Offline Translation wraps the selected speech adapter with an independent CPU worker
-using CTranslate2 and int8 Helsinki OPUS-MT models. Source updates return
-immediately. One replaceable pending speech window and one in-flight window
-bound work; the worker does not retranslate accumulated history. Live target
-changes use the existing target control and revision numbers to discard results
-from before a pause, removal, or resume. Stop kills and reaps the local child.
-The Rust adapter bounds requests to 2 KiB, responses to 8 KiB, and inference to
-10 seconds. Final translation drain is limited to one second.
+Offline Translation wraps the selected speech adapter with an independent CPU
+worker. Source updates return immediately. Each accepted sentence is translated
+once, in order; one is in flight and at most eight wait. Live target changes
+use the existing target control and revision numbers to discard results from
+before a pause, removal, or resume.
 
-The package contains the worker, verified runtime wheels, and four converted
-models. Conversion and external retrieval happen only at build time. Offline
-paths never construct an online transcriber, and vocabulary cloud lookups are
-disabled while an offline session is active.
+The worker (`scripts/offline-translate.py`, Python standard library only) runs
+a pinned llama.cpp `llama-server` with the Hy-MT2 model and talks to it over a
+Unix socket in a directory only the user can enter. The app ends the worker
+with SIGKILL; the engine is bound to the worker's life by the kernel, so it
+ends too, and the next worker removes the leftover socket directory. The
+prompt names only the target language, so the spoken language may be unknown.
+The Rust adapter bounds a segment to 512 bytes, responses to 8 KiB, start-up to
+60 seconds and one translation to 30 seconds. Stop waits up to eight seconds for
+the last sentences.
 
-### Japanese and Vietnamese streaming speech
+The package contains the worker, the engine and the model, all fetched and
+verified at build time. Offline paths never construct an online transcriber,
+and vocabulary cloud lookups are disabled while an offline session is active.
 
-`lcrt-app::models::speech_model` chooses `lcrt-stt-sherpa` for explicit Japanese
-and Vietnamese with the built-in pack. Auto, other languages, and custom
-Whisper paths keep `lcrt-stt-whisper`. The controller feeds either adapter into
-the same pipeline and local translation wrapper.
+### Streaming speech
+
+`lcrt-app::models::speech_model` chooses `lcrt-stt-sherpa` for every language
+and Auto. Only a custom Whisper path uses `lcrt-stt-whisper`. The controller
+feeds either adapter into the same pipeline and local translation wrapper.
 
 The streaming adapter verifies the pinned model hashes before native loading.
-One pipeline thread owns the recognizer and stream, feeds 20 ms increments,
-and performs greedy decoding with one CPU inference thread. Partials replace
-the current utterance, endpoints finalize it once, and Stop flushes the tail.
-GTK already replaces only the changed suffix, preserving the visible prefix.
-The existing eight-chunk PipeWire queue and controller generations remain
-authoritative for capture pressure and session ownership.
+One pipeline thread owns the recognizer and stream, feeds 20 ms increments, and
+performs greedy decoding with at most two CPU threads. The spoken language is a
+per-stream option; without one the model detects it. Decoding only appends, so
+text already shown is reported as stable, endpoints finalize an utterance once,
+and Stop flushes the tail. An utterance without a pause is closed after 60 s.
 
-The source patch uses existing stream options to select a vocabulary-derived
-language seed. It changes no C ABI structures or Rust binding layout. Configured
-reset restores the language seed and clears the decoder cache explicitly.
-Default streams retain upstream blank initialization and reset behavior. Rust
-requires the patched runtime's seed acknowledgment before starting capture.
-See [the native proof and reproduction steps](../experiments/sherpa-ja-vi/README.md).
+The model decodes about 1.1 s of audio at a time, so the PipeWire queue holds
+256 chunks: with the former eight, a busy CPU made it drop speech.
+
+Measurements: [offline language report](OFFLINE_LANGUAGES_ACCEPTANCE.md).

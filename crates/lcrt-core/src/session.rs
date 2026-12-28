@@ -11,7 +11,7 @@ pub enum ProcessingMode {
     /// Local Whisper transcription; audio never leaves the device.
     #[default]
     OfflineCaptions,
-    /// Local transcription followed by local OPUS-MT translation.
+    /// Local transcription followed by local machine translation.
     OfflineTranslation,
     /// Streaming transcription by the online service.
     OnlineCaptions,

@@ -40,7 +40,6 @@ cargo build --locked --release -p lcrt-app
 model_cache="$(realpath -m -- "${LCRT_MODEL_CACHE:-${repo_root}/target/share/lcrt/models}")"
 python3 scripts/fetch-models.py "${model_cache}"
 python3 scripts/prepare-translation.py
-python_abi="$(python3 -c 'import sys; print(f"{sys.version_info.major}.{sys.version_info.minor}")')"
 
 work_dir="$(mktemp -d)"
 trap 'rm -rf -- "${work_dir}"' EXIT
@@ -100,10 +99,8 @@ prepare = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(prepare)
 prepare.stage_bundle(Path('target/share/lcrt/translation'), Path(sys.argv[1]))
 PYTHON
-find "${stage}/usr/share/lcrt/translation" -type d -name __pycache__ -prune -exec rm -rf {} +
-install -Dm644 packaging/licenses/opus-CC-BY-4.0.txt "${doc_dir}/opus-CC-BY-4.0.txt"
+translation_engine="${stage}/usr/share/lcrt/translation/engine"
 install -Dm644 packaging/translation-models.json "${doc_dir}/translation-models.json"
-install -Dm644 packaging/translation-runtime.json "${doc_dir}/translation-runtime.json"
 install -Dm644 README.md "${doc_dir}/README.md"
 install -Dm644 docs/PRIVACY.md "${doc_dir}/PRIVACY.md"
 
@@ -131,27 +128,30 @@ for model in json.load(open('packaging/models.json'))['models']:
     print(f" SHA-256: {model['sha256']}")
     for line in open(model['license_file']).read().rstrip().splitlines():
         print(' ' + (line or '.'))
-for model in json.load(open('packaging/translation-models.json'))['models']:
-    print(f"\nFiles: usr/share/lcrt/translation/{model['pair']}/*")
-    print(f"Copyright: {model['copyright']}")
-    print(f"License: {model['license']}")
-    print(f"Comment: {model['url']}; SHA-256: {model['sha256']}")
-    for line in open('packaging/licenses/opus-CC-BY-4.0.txt').read().rstrip().splitlines():
+for item in json.load(open('packaging/translation-models.json')).values():
+    print(f"\nFiles: usr/share/lcrt/translation/{item['destination']}*")
+    print(f"Copyright: {item['copyright']}")
+    print(f"License: {item['license']}")
+    print(f"Comment: {item['purpose']}.")
+    print(f" Source: {item['url']}")
+    print(f" SHA-256: {item['sha256']}")
+    for line in open(item['license_file']).read().rstrip().splitlines():
         print(' ' + (line or '.'))
-print("\nComment: Runtime wheel pins are recorded in translation-runtime.json.")
-print(" Runtime copyrights and licenses are included under usr/share/lcrt/translation/runtime.")
 MODELS
 } >"${doc_dir}/copyright"
 chmod 644 "${doc_dir}/copyright"
 
 # dpkg-shlibdeps reads package names from a debian/control file.
+# The translation engine's own libraries belong to no package, hence
+# --ignore-missing-info.
 mkdir -p "${work_dir}/shlibs/debian"
 printf 'Source: %s\n\nPackage: %s\nArchitecture: any\n' "${PACKAGE}" "${PACKAGE}" \
   >"${work_dir}/shlibs/debian/control"
 depends="$(cd "${work_dir}/shlibs" &&
-  dpkg-shlibdeps -O -l"${stage}/usr/lib/lcrt" -x"${PACKAGE}" \
+  dpkg-shlibdeps -O --ignore-missing-info -l"${stage}/usr/lib/lcrt" -x"${PACKAGE}" \
     "${stage}/usr/bin/lcrt" "${stage}/usr/lib/lcrt/libsherpa-onnx-c-api.so" \
-    "${stage}/usr/lib/lcrt/libonnxruntime.so" 2>/dev/null |
+    "${stage}/usr/lib/lcrt/libonnxruntime.so" \
+    -l"${translation_engine}" "${translation_engine}"/* 2>/dev/null |
   sed -n 's/^shlibs:Depends=//p')"
 test -n "${depends}"
 
@@ -163,7 +163,7 @@ Version: ${version}
 Architecture: ${architecture}
 Maintainer: LILOPOP contributors <lcrt@users.noreply.github.com>
 Installed-Size: ${installed_size}
-Depends: ${depends}, python${python_abi}
+Depends: ${depends}, python3
 Recommends: pipewire, gnome-keyring
 Section: sound
 Priority: optional
@@ -175,7 +175,7 @@ Description: LILOPOP live captions and offline translation
  Online Captions, Online Translation and vocabulary explanations use
  the user's own OpenAI API key, stored in the desktop keyring, and stream
  audio or selected text to OpenAI only while in use. API charges may apply.
- Offline Translation runs locally for Japanese↔English and Vietnamese↔English.
+ Offline Translation runs locally between any two of those languages.
  LILOPOP has no telemetry.
 CONTROL
 
