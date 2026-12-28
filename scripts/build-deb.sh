@@ -56,7 +56,6 @@ for library in libsherpa-onnx-c-api.so libonnxruntime.so; do
 done
 native_docs="${doc_dir}/streaming-native"
 mkdir -p "${native_docs}"
-install -m644 packaging/native/sherpa-initial-context.patch "${native_docs}/"
 install -m644 packaging/native/runtime.json "${native_docs}/"
 install -m644 packaging/licenses/streaming-Apache-2.0.txt "${native_docs}/"
 install -m644 packaging/licenses/streaming-NOTICE.txt "${native_docs}/"
@@ -172,8 +171,7 @@ Homepage: https://github.com/hoangnguyen7474/lcrt
 Description: LILOPOP live captions and offline translation
  LILOPOP shows real-time captions for system audio or a microphone.
  Offline Captions work right after installation with the included
- streaming speech pack for Japanese and Vietnamese and Whisper Tiny
- for other languages; audio stays on the device.
+ streaming speech model, in eight languages; audio stays on the device.
  Online Captions, Online Translation and vocabulary explanations use
  the user's own OpenAI API key, stored in the desktop keyring, and stream
  audio or selected text to OpenAI only while in use. API charges may apply.

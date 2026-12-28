@@ -1573,6 +1573,7 @@ dependencies = [
 name = "lcrt-stt-sherpa"
 version = "2.0.0"
 dependencies = [
+ "hound",
  "lcrt-core",
  "serde",
  "serde_json",

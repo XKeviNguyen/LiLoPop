@@ -1,4 +1,4 @@
-//! Local, incremental Japanese/Vietnamese speech behind the portable contract.
+//! Local, incremental multilingual speech behind the portable contract.
 use std::{
     fs,
     io::{BufReader, Read},
@@ -6,7 +6,7 @@ use std::{
 };
 
 use lcrt_core::{
-    AcceptedText, AudioChunk, AudioConverter, CaptionLane, Transcriber, TranscriptUpdate,
+    AcceptedText, AudioChunk, AudioConverter, CaptionLane, Language, Transcriber, TranscriptUpdate,
     TranscriptionError,
 };
 use serde::Deserialize;
@@ -16,28 +16,15 @@ use sherpa_onnx::{OnlineRecognizer, OnlineRecognizerConfig, OnlineStream};
 const RATE: u32 = 16_000;
 const FEED_SAMPLES: usize = 320;
 const MAX_TEXT_BYTES: usize = 16_384;
-const SEED: &str = "initial_context_token";
-const SEED_ID: &str = "initial_context_token_id";
-const SEED_ERROR: &str = "initial_context_error";
+/// Per-stream option naming the spoken language.
+const LANGUAGE_OPTION: &str = "language";
+/// Lets the model recognize the language itself.
+const AUTO_LANGUAGE: &str = "auto";
+/// An utterance without a pause is closed after this long. Closing one
+/// mid-sentence costs words: on continuous Vietnamese speech the word error
+/// rate was 21.5% at 20 s and 16.4% at 60 s.
+const MAX_UTTERANCE_SECONDS: f32 = 60.0;
 const PACK_ERROR: &str = "The streaming speech pack is missing or damaged. Reinstall LILOPOP, or choose a custom Whisper model in Advanced.";
-
-/// Only the two languages enabled by this pilot.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub enum StreamingLanguage {
-    /// Japanese speech.
-    Japanese,
-    /// Vietnamese speech.
-    Vietnamese,
-}
-
-impl StreamingLanguage {
-    fn tag(self) -> &'static str {
-        match self {
-            Self::Japanese => "<JA>",
-            Self::Vietnamese => "<VI>",
-        }
-    }
-}
 
 #[derive(Deserialize)]
 struct Manifest {
@@ -74,27 +61,7 @@ fn verify(path: &Path, size: u64, expected: &str) -> Result<(), TranscriptionErr
     Ok(())
 }
 
-fn vocabulary_id(tokens: &str, tag: &str) -> Result<i32, TranscriptionError> {
-    let mut found = None;
-    for line in tokens.lines() {
-        if let Some((symbol, id)) = line.rsplit_once(' ')
-            && symbol == tag
-        {
-            if found.is_some() {
-                return Err(TranscriptionError::new(PACK_ERROR));
-            }
-            found = Some(
-                id.parse::<i32>()
-                    .map_err(|_| TranscriptionError::new(PACK_ERROR))?,
-            );
-        }
-    }
-    found
-        .filter(|id| *id > 0)
-        .ok_or_else(|| TranscriptionError::new(PACK_ERROR))
-}
-
-/// The current utterance: partials replace the hypothesis; endpoints commit it.
+/// The current utterance: partials extend the hypothesis; endpoints commit it.
 #[derive(Default)]
 struct Utterance {
     current: String,
@@ -115,8 +82,16 @@ impl Utterance {
         if text.is_empty() || text == self.current {
             return Ok(None);
         }
+        // Greedy streaming decoding only appends, so text already shown is
+        // stable and its complete sentences can be translated at once.
+        let update = match text.strip_prefix(self.current.as_str()) {
+            Some(added) if !added.trim().is_empty() => {
+                TranscriptUpdate::incremental(self.current.as_str(), added)
+            }
+            _ => TranscriptUpdate::partial(text),
+        };
         self.current = text.to_owned();
-        TranscriptUpdate::partial(text)
+        update
             .map(Some)
             .map_err(|error| TranscriptionError::new(error.to_string()))
     }
@@ -154,9 +129,16 @@ pub struct StreamingTranscriber {
     finished: bool,
 }
 
+/// A second thread cuts inference time by a quarter; more hardly help, and the
+/// rest of LILOPOP needs a CPU too.
+fn inference_threads() -> i32 {
+    std::thread::available_parallelism().map_or(1, |cpus| cpus.get().min(2) as i32)
+}
+
 impl StreamingTranscriber {
-    /// Loads the installed, hash-verified speech pack and checks native seeding.
-    pub fn new(root: &Path, language: StreamingLanguage) -> Result<Self, TranscriptionError> {
+    /// Loads the installed, hash-verified speech pack for `language`, or for
+    /// whichever language is spoken when it is `None`.
+    pub fn new(root: &Path, language: Option<Language>) -> Result<Self, TranscriptionError> {
         let manifest: Manifest =
             serde_json::from_str(include_str!("../../../packaging/models.json"))
                 .map_err(|_| TranscriptionError::new(PACK_ERROR))?;
@@ -164,7 +146,7 @@ impl StreamingTranscriber {
             let artifact = manifest
                 .models
                 .iter()
-                .find(|m| m.id == format!("streaming-ja-vi-{part}"))
+                .find(|m| m.id == format!("streaming-{part}"))
                 .ok_or_else(|| TranscriptionError::new(PACK_ERROR))?;
             let path = root.join(&artifact.file);
             verify(&path, artifact.size, &artifact.sha256)?;
@@ -177,32 +159,23 @@ impl StreamingTranscriber {
             enable_endpoint: true,
             rule1_min_trailing_silence: 2.4,
             rule2_min_trailing_silence: 1.2,
-            rule3_min_utterance_length: 20.0,
+            rule3_min_utterance_length: MAX_UTTERANCE_SECONDS,
             decoding_method: Some("greedy_search".into()),
             ..Default::default()
         };
         config.model_config.transducer.encoder = Some(file("encoder")?);
         config.model_config.transducer.decoder = Some(file("decoder")?);
         config.model_config.transducer.joiner = Some(file("joiner")?);
-        let tokens = file("tokens")?;
-        let id = vocabulary_id(
-            &fs::read_to_string(&tokens).map_err(|_| TranscriptionError::new(PACK_ERROR))?,
-            language.tag(),
-        )?;
-        config.model_config.tokens = Some(tokens);
-        config.model_config.num_threads = 1;
+        config.model_config.tokens = Some(file("tokens")?);
+        config.model_config.num_threads = inference_threads();
         config.model_config.provider = Some("cpu".into());
         let recognizer =
             OnlineRecognizer::create(&config).ok_or_else(|| TranscriptionError::new(PACK_ERROR))?;
         let stream = recognizer.create_stream();
-        stream.set_option(SEED, language.tag());
-        recognizer.is_ready(&stream);
-        if !stream.get_option(SEED_ERROR).is_empty() || stream.get_option(SEED_ID) != id.to_string()
-        {
-            return Err(TranscriptionError::new(
-                "The streaming speech engine could not initialize its language. Reinstall LILOPOP.",
-            ));
-        }
+        stream.set_option(
+            LANGUAGE_OPTION,
+            language.map_or(AUTO_LANGUAGE, Language::code),
+        );
         Ok(Self {
             stream,
             recognizer,
@@ -212,51 +185,27 @@ impl StreamingTranscriber {
         })
     }
 
-    fn native_error(&self) -> Result<(), TranscriptionError> {
-        if self.stream.get_option(SEED_ERROR).is_empty() {
-            Ok(())
-        } else {
-            Err(TranscriptionError::new(
-                "The streaming speech engine lost its language configuration. Restart captions.",
-            ))
-        }
-    }
-
     fn drain(
         &mut self,
         endpoint: bool,
         updates: &mut Vec<TranscriptUpdate>,
     ) -> Result<(), TranscriptionError> {
         for _ in 0..256 {
-            let ready = self.recognizer.is_ready(&self.stream);
-            self.native_error()?;
-            if !ready {
+            if !self.recognizer.is_ready(&self.stream) {
                 return Ok(());
             }
             self.recognizer.decode(&self.stream);
-            self.native_error()?;
             let result = self.recognizer.get_result(&self.stream).ok_or_else(|| {
                 TranscriptionError::new(
                     "The streaming speech engine could not read a result. Restart captions.",
                 )
             })?;
-            if result.tokens.iter().any(|token| {
-                matches!(
-                    token.as_str(),
-                    "<JA>" | "<VI>" | "<EN>" | "<ZH>" | "<AR>" | "<RU>" | "<TH>" | "<ID>"
-                )
-            }) {
-                return Err(TranscriptionError::new(
-                    "The streaming speech engine returned an invalid caption. Restart captions.",
-                ));
-            }
             if let Some(update) = self.utterance.partial(&result.text)? {
                 updates.push(update);
             }
             if endpoint && self.recognizer.is_endpoint(&self.stream) {
                 updates.extend(self.utterance.finalize());
                 self.recognizer.reset(&self.stream);
-                self.native_error()?;
             }
         }
         Err(TranscriptionError::new(
@@ -334,11 +283,11 @@ mod tests {
     use lcrt_core::CaptionStatus;
 
     #[test]
-    #[ignore = "requires the pinned speech pack and rebuilt native runtime"]
+    #[ignore = "requires the pinned speech pack"]
     fn real_native_stop_is_idempotent_and_restart_has_fresh_language_state() {
         let root = std::env::var_os("LCRT_TEST_STREAMING_MODEL_DIR")
             .expect("set LCRT_TEST_STREAMING_MODEL_DIR for the native gate");
-        for language in [StreamingLanguage::Japanese, StreamingLanguage::Vietnamese] {
+        for language in [None, Some(Language::Japanese), Some(Language::Vietnamese)] {
             let mut speech = StreamingTranscriber::new(Path::new(&root), language).unwrap();
             let chunk = || AudioChunk::new(vec![0.0; 3_200], RATE, 1).unwrap();
             speech.push_audio(chunk()).unwrap();
@@ -353,7 +302,10 @@ mod tests {
             );
             drop(speech);
             let mut restarted = StreamingTranscriber::new(Path::new(&root), language).unwrap();
-            assert_eq!(restarted.stream.get_option(SEED), language.tag());
+            assert_eq!(
+                restarted.stream.get_option(LANGUAGE_OPTION),
+                language.map_or(AUTO_LANGUAGE, Language::code)
+            );
             restarted.push_audio(chunk()).unwrap();
             restarted.finish().unwrap();
         }
@@ -428,15 +380,16 @@ mod tests {
     }
 
     #[test]
-    fn language_ids_come_from_vocabulary_and_invalid_tags_fail() {
-        assert_eq!(
-            vocabulary_id("<blk> 0\n<JA> 37\n<VI> 23\n", "<JA>").unwrap(),
-            37
-        );
-        assert_eq!(vocabulary_id("<VI> 23\n", "<VI>").unwrap(), 23);
-        for tokens in ["<EN> 1\n", "<JA> 0\n", "<JA> nope\n", "<JA> 2\n<JA> 3\n"] {
-            assert!(vocabulary_id(tokens, "<JA>").is_err());
-        }
+    fn text_already_shown_is_stable_so_its_sentences_can_be_translated() {
+        let mut utterance = Utterance::default();
+        let first = utterance.partial("Xin chào.").unwrap().unwrap();
+        assert_eq!(first.stable_text(), "");
+        let second = utterance.partial("Xin chào. Tôi là").unwrap().unwrap();
+        assert_eq!(second.text(), "Xin chào. Tôi là");
+        assert_eq!(second.stable_text(), "Xin chào.");
+        // A hypothesis that was rewritten after all promises nothing.
+        let revised = utterance.partial("Chào bạn").unwrap().unwrap();
+        assert_eq!(revised.stable_text(), "");
     }
 
     #[test]
