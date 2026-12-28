@@ -367,6 +367,7 @@ impl OnlineSession {
 
     /// Waits, within the deadline set by [`Self::begin_finish`], for the
     /// final results.
+    /// Returns at once for a session that was not asked to finish.
     pub fn wait_finished(&mut self) -> Result<Vec<TranscriptUpdate>, TranscriptionError> {
         let mut updates = Vec::new();
         while let State::Finishing { deadline } = self.state {
