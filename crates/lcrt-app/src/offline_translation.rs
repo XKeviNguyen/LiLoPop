@@ -1186,6 +1186,14 @@ for line in sys.stdin:
         .unwrap();
         root
     }
+    /// Waits until the echo worker is translating, not only asked to.
+    fn wait_for_first_decode(root: &Path) {
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while !root.join("entered1").exists() {
+            assert!(Instant::now() < deadline, "translation did not start");
+            thread::sleep(Duration::from_millis(1));
+        }
+    }
     fn chunk() -> AudioChunk {
         AudioChunk::new(vec![0.0; 320], 16000, 1).unwrap()
     }
@@ -1436,9 +1444,9 @@ for line in sys.stdin:
         let control = english_control();
         let mut adapter = adapter(&root, script, control.clone());
         let mut seen = vec![String::new()];
-        for _ in 0..2 {
-            english(&adapter.push_audio(speech()).unwrap(), &mut seen);
-        }
+        english(&adapter.push_audio(speech()).unwrap(), &mut seen);
+        wait_for_first_decode(&root);
+        english(&adapter.push_audio(speech()).unwrap(), &mut seen);
         std::fs::remove_file(root.join("hold1")).unwrap();
         settle(&mut adapter, &mut seen);
         assert_eq!(
@@ -1535,9 +1543,7 @@ for line in sys.stdin:
         control.apply(lcrt_core::TargetChange::Add(Language::French));
         let mut adapter = adapter(&root, script, control);
         adapter.push_audio(speech()).unwrap();
-        while !root.join("entered1").exists() {
-            thread::sleep(Duration::from_millis(1));
-        }
+        wait_for_first_decode(&root);
         let hold = root.join("hold1");
         let release = thread::spawn(move || {
             thread::sleep(Duration::from_millis(200));
