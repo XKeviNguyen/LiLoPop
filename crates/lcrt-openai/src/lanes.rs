@@ -1186,7 +1186,9 @@ mod tests {
             assert_eq!(original(update), "one");
         }
         release.send(()).unwrap();
-        let update = started.pump(|update| original(update) == "one two");
+        // The words and their translation arrive as separate messages.
+        let update = started
+            .pump(|update| original(update) == "one two" && has(Vietnamese, "Xin chào")(update));
         assert_eq!(text(&update, English), Some("Hello"));
         assert_eq!(text(&update, Vietnamese), Some("Xin chào"));
     }
@@ -1211,7 +1213,9 @@ mod tests {
         let update = started.pump(|update| targets(update) == [Vietnamese]);
         assert_eq!(original(&update), "one");
         release.send(()).unwrap();
-        let update = started.pump(|update| original(update) == "one two");
+        // The words and their translation arrive as separate messages.
+        let update = started
+            .pump(|update| original(update) == "one two" && has(Vietnamese, "Xin chào")(update));
         assert_eq!(text(&update, Vietnamese), Some("Xin chào"));
     }
 
