@@ -1520,7 +1520,7 @@ checksum = "bbd2bcb4c963f2ddae06a2efc7e9f3591312473c50c6685e1f298068316e66fe"
 
 [[package]]
 name = "lcrt-app"
-version = "2.1.0"
+version = "2.1.1"
 dependencies = [
  "gtk4",
  "lcrt-audio-pipewire",
@@ -1536,7 +1536,7 @@ dependencies = [
 
 [[package]]
 name = "lcrt-audio-pipewire"
-version = "2.1.0"
+version = "2.1.1"
 dependencies = [
  "lcrt-core",
  "pipewire",
@@ -1545,7 +1545,7 @@ dependencies = [
 
 [[package]]
 name = "lcrt-core"
-version = "2.1.0"
+version = "2.1.1"
 dependencies = [
  "rubato",
  "serde",
@@ -1555,7 +1555,7 @@ dependencies = [
 
 [[package]]
 name = "lcrt-openai"
-version = "2.1.0"
+version = "2.1.1"
 dependencies = [
  "base64 0.22.1",
  "keyring",
@@ -1571,7 +1571,7 @@ dependencies = [
 
 [[package]]
 name = "lcrt-stt-sherpa"
-version = "2.1.0"
+version = "2.1.1"
 dependencies = [
  "hound",
  "lcrt-core",
@@ -1583,7 +1583,7 @@ dependencies = [
 
 [[package]]
 name = "lcrt-stt-whisper"
-version = "2.1.0"
+version = "2.1.1"
 dependencies = [
  "hound",
  "lcrt-core",
@@ -1593,7 +1593,7 @@ dependencies = [
 
 [[package]]
 name = "lcrt-ui-gtk"
-version = "2.1.0"
+version = "2.1.1"
 dependencies = [
  "gtk4",
  "gtk4-layer-shell",
