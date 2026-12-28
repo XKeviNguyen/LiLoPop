@@ -287,16 +287,87 @@ impl LaneFailures {
     }
 }
 
-/// The controller is the authoritative owner of application termination.
+/// The one session the controller owns, and what happens to it.
 ///
-/// `Active` owns the only live pipeline session. A shutdown transitions through
-/// `ShutdownRequested`, cancels that session if present, and then detaches it
-/// before reaching `Terminated`; the GTK thread never waits for worker joins.
+/// ```text
+/// Idle ──start──▶ Running ──stop──▶ Stopping ──ended──▶ Idle
+///                    │                 ▲ │
+///                    │            stop │ │ start
+///                    │                 │ ▼
+///                    └────start────▶ Replacing ──ended──▶ Idle, start again
+/// ```
+///
+/// Shutdown cancels a session and detaches it on the way to `Terminated`; the
+/// GTK thread never waits for worker joins.
 enum ControllerState {
     Idle,
-    Active(PipelineSession),
-    ShutdownRequested,
+    /// Loading, connecting or captioning.
+    Running(PipelineSession),
+    /// Asked to end, and finishing its last captions.
+    Stopping(PipelineSession),
+    /// Asked to end at once. The options start once it has fully stopped, so
+    /// two sessions never overlap.
+    Replacing(PipelineSession, SessionOptions),
     Terminated,
+}
+
+impl ControllerState {
+    fn session(&self) -> Option<&PipelineSession> {
+        match self {
+            Self::Running(session) | Self::Stopping(session) | Self::Replacing(session, _) => {
+                Some(session)
+            }
+            Self::Idle | Self::Terminated => None,
+        }
+    }
+
+    /// The options that start once the present session has ended.
+    fn replacement(&self) -> Option<&SessionOptions> {
+        match self {
+            Self::Replacing(_, options) => Some(options),
+            _ => None,
+        }
+    }
+
+    /// Asks the session to end, with nothing after it. Returns whether there
+    /// is one.
+    fn stop(&mut self) -> bool {
+        *self = match std::mem::replace(self, Self::Idle) {
+            Self::Running(session) | Self::Stopping(session) | Self::Replacing(session, _) => {
+                session.startup.cancel();
+                Self::Stopping(session)
+            }
+            other => other,
+        };
+        matches!(self, Self::Stopping(_))
+    }
+
+    /// Asks the session to end at once and `options` to follow it. Without a
+    /// session, gives them back to start now.
+    fn replace_with(&mut self, options: SessionOptions) -> Option<SessionOptions> {
+        let session = match std::mem::replace(self, Self::Idle) {
+            Self::Running(session) | Self::Stopping(session) | Self::Replacing(session, _) => {
+                session
+            }
+            other => {
+                *self = other;
+                return Some(options);
+            }
+        };
+        session.abandoned.store(true, Ordering::Release);
+        session.startup.cancel();
+        *self = Self::Replacing(session, options);
+        None
+    }
+}
+
+/// A session that ended.
+struct Completed {
+    result: Result<RunSummary, SessionFailure>,
+    /// Whether its backend ever became ready.
+    backend_ready: bool,
+    /// What to start in its place.
+    replacement: Option<SessionOptions>,
 }
 
 /// How the controller ended.
@@ -342,7 +413,6 @@ pub(crate) struct Controller {
     save_warning_shown: bool,
     state: ControllerState,
     generation: SessionGeneration,
-    pending_start: Option<SessionOptions>,
     history: Option<History>,
 }
 
@@ -370,7 +440,6 @@ impl Controller {
             save_warning_shown: false,
             state: ControllerState::Idle,
             generation: SessionGeneration::default(),
-            pending_start: None,
             history,
         }
     }
@@ -379,20 +448,25 @@ impl Controller {
         let status = self.credentials.status();
         notify_ui(self.sink.set_credential(credential_view(status)));
         loop {
-            if let Some((completed, backend_ready)) = take_completed_session(&mut self.state) {
+            if let Some(Completed {
+                result,
+                backend_ready,
+                replacement,
+            }) = take_completed_session(&mut self.state)
+            {
                 // A diagnostic passes only if it exercised the whole path:
                 // a working backend and captured audio.
-                let captured_audio = completed
+                let captured_audio = result
                     .as_ref()
                     .is_ok_and(|summary| summary.audio_chunks > 0);
                 let succeeded = captured_audio && backend_ready;
-                if self.overrides.smoke && completed.is_ok() && !succeeded {
+                if self.overrides.smoke && result.is_ok() && !succeeded {
                     error!(
                         backend_ready,
                         captured_audio, "diagnostic failed: the capture path did not run"
                     );
                 }
-                self.publish_completion(completed);
+                self.publish_completion(result, replacement.is_some());
                 if self.overrides.smoke {
                     notify_ui(self.sink.quit());
                     return if succeeded {
@@ -401,30 +475,24 @@ impl Controller {
                         ControllerOutcome::SmokeFailed
                     };
                 }
-                if let Some(options) = self.pending_start.take() {
+                if let Some(options) = replacement {
                     self.start(options);
                 }
             }
 
             match actions.recv_timeout(CONTROLLER_POLL_INTERVAL) {
                 Ok(CaptionUiAction::Start(options)) => {
-                    if matches!(self.state, ControllerState::Active(_)) {
-                        // Replace the running session once it has fully stopped,
-                        // so two sessions never overlap.
-                        self.pending_start = Some(options);
-                        if let ControllerState::Active(session) = &self.state {
-                            session.abandoned.store(true, Ordering::Release);
-                        }
-                        self.cancel_active();
-                    } else if !self.start(options) && self.overrides.smoke {
+                    if let Some(options) = self.state.replace_with(options)
+                        && !self.start(options)
+                        && self.overrides.smoke
+                    {
                         notify_ui(self.sink.quit());
                         return ControllerOutcome::SmokeFailed;
                     }
                 }
                 Ok(CaptionUiAction::ChangeTarget(change)) => self.change_target(change),
                 Ok(CaptionUiAction::Stop) => {
-                    self.pending_start = None;
-                    if self.cancel_active() {
+                    if self.state.stop() {
                         notify_ui(self.sink.set_status("Stopping…"));
                     }
                 }
@@ -474,7 +542,7 @@ impl Controller {
     /// Shows an error in the window's banner, replacing whatever it showed.
     fn show_error(&mut self, message: impl Into<String>, needs_settings: bool) {
         self.save_warning_shown = false;
-        if let ControllerState::Active(session) = &self.state {
+        if let Some(session) = self.state.session() {
             session.failures.banner_replaced();
         }
         let message = message.into();
@@ -489,12 +557,12 @@ impl Controller {
     /// The window sends none while a replacement session starts, which takes
     /// its targets from its own options.
     fn change_target(&mut self, change: TargetChange) {
-        if let ControllerState::Active(PipelineSession {
+        if let Some(PipelineSession {
             targets: Some(control),
             failures,
             offline_source,
             ..
-        }) = &self.state
+        }) = self.state.session()
         {
             let before = control.targets();
             let refused = offline_source.is_some_and(|source| match change {
@@ -526,15 +594,6 @@ impl Controller {
         }
     }
 
-    fn cancel_active(&self) -> bool {
-        if let ControllerState::Active(session) = &self.state {
-            session.startup.cancel();
-            true
-        } else {
-            false
-        }
-    }
-
     /// Starts a session; returns false when it could not start.
     fn start(&mut self, options: SessionOptions) -> bool {
         let Some(source) = self
@@ -544,6 +603,8 @@ impl Controller {
             .cloned()
         else {
             self.show_error("The selected audio source is no longer available.", false);
+            notify_ui(self.sink.set_running(false));
+            notify_ui(self.sink.set_status("Ready"));
             return false;
         };
         let backend = match self.resolve_backend(&options) {
@@ -601,7 +662,7 @@ impl Controller {
                 session
                     .failures
                     .set_fallback(self.preferences_save_error.clone());
-                self.state = ControllerState::Active(session);
+                self.state = ControllerState::Running(session);
                 true
             }
             Err(message) => {
@@ -657,8 +718,7 @@ impl Controller {
         }
     }
 
-    fn publish_completion(&mut self, result: Result<RunSummary, SessionFailure>) {
-        let replacing = self.pending_start.is_some();
+    fn publish_completion(&mut self, result: Result<RunSummary, SessionFailure>, replacing: bool) {
         match result {
             Ok(summary) => {
                 info!(
@@ -692,7 +752,7 @@ impl Controller {
     /// until LILOPOP quits, and the user is told they were not saved.
     fn persist_preferences(&mut self) {
         self.save_preferences_now();
-        if let ControllerState::Active(session) = &self.state {
+        if let Some(session) = self.state.session() {
             session
                 .failures
                 .set_fallback(self.preferences_save_error.clone());
@@ -708,8 +768,10 @@ impl Controller {
                 // Clear the banner only if it still shows the save warning,
                 // not an error that replaced it since, such as a lane failure
                 // reported by a running session.
-                let lane_failure_shown = matches!(&self.state,
-                    ControllerState::Active(session) if session.failures.shown());
+                let lane_failure_shown = self
+                    .state
+                    .session()
+                    .is_some_and(|session| session.failures.shown());
                 if self.preferences_save_error.take().is_some()
                     && self.save_warning_shown
                     && !lane_failure_shown
@@ -775,12 +837,12 @@ impl Controller {
     }
 
     fn vocabulary_is_offline(&self) -> bool {
-        self.pending_start
-            .as_ref()
+        self.state
+            .replacement()
             .is_some_and(|options| !options.mode.streams_audio_online())
-            || match &self.state {
-                ControllerState::Active(session) => session.offline,
-                _ => !self.preferences.general.default_mode.streams_audio_online(),
+            || match self.state.session() {
+                Some(session) => session.offline,
+                None => !self.preferences.general.default_mode.streams_audio_online(),
             }
     }
 
@@ -922,10 +984,7 @@ fn problem_view(message: &str) -> CredentialView {
 }
 
 fn request_controller_shutdown(state: &mut ControllerState) {
-    let previous = std::mem::replace(state, ControllerState::ShutdownRequested);
-    if let ControllerState::Active(session) = previous {
-        session.startup.cancel();
-    }
+    state.stop();
     *state = ControllerState::Terminated;
 }
 
@@ -1157,34 +1216,33 @@ fn start_audio_after_stt<A, E>(
     Ok(Some(audio))
 }
 
-/// The finished session's result, and whether its backend ever became ready.
-fn take_completed_session(
-    state: &mut ControllerState,
-) -> Option<(Result<RunSummary, SessionFailure>, bool)> {
-    let result = match state {
-        ControllerState::Active(session) => match session.result.try_recv() {
-            Ok(result) => result,
-            Err(TryRecvError::Empty) => return None,
-            Err(TryRecvError::Disconnected) => Err(SessionFailure::new(
-                "caption pipeline result channel disconnected",
-            )),
-        },
-        ControllerState::Idle
-        | ControllerState::ShutdownRequested
-        | ControllerState::Terminated => return None,
+/// The session that ended, if it did. The controller is then `Idle`.
+fn take_completed_session(state: &mut ControllerState) -> Option<Completed> {
+    let result = match state.session()?.result.try_recv() {
+        Ok(result) => result,
+        Err(TryRecvError::Empty) => return None,
+        Err(TryRecvError::Disconnected) => Err(SessionFailure::new(
+            "caption pipeline result channel disconnected",
+        )),
     };
-    let previous = std::mem::replace(state, ControllerState::Idle);
-    let ControllerState::Active(completed) = previous else {
-        unreachable!("only an active session can produce a completion");
+    let (session, replacement) = match std::mem::replace(state, ControllerState::Idle) {
+        ControllerState::Running(session) | ControllerState::Stopping(session) => (session, None),
+        ControllerState::Replacing(session, options) => (session, Some(options)),
+        ControllerState::Idle | ControllerState::Terminated => {
+            unreachable!("only a session can produce a completion")
+        }
     };
-    let backend_ready = completed.backend_ready.load(Ordering::Acquire);
-    if completed.worker.join().is_err() {
-        return Some((
-            Err(SessionFailure::new("caption pipeline worker panicked")),
-            backend_ready,
-        ));
-    }
-    Some((result, backend_ready))
+    let backend_ready = session.backend_ready.load(Ordering::Acquire);
+    let result = if session.worker.join().is_err() {
+        Err(SessionFailure::new("caption pipeline worker panicked"))
+    } else {
+        result
+    };
+    Some(Completed {
+        result,
+        backend_ready,
+        replacement,
+    })
 }
 
 pub(crate) fn notify_ui(result: Result<(), CaptionSinkError>) {
@@ -1201,7 +1259,7 @@ mod tests {
         sync::{
             Arc, Barrier,
             atomic::{AtomicBool, Ordering},
-            mpsc::sync_channel,
+            mpsc::{SyncSender, sync_channel},
         },
         thread,
     };
@@ -1211,7 +1269,10 @@ mod tests {
         StartupGate, StartupPhase, credential_view, key_to_test, request_controller_shutdown,
         start_audio_after_stt, take_completed_session,
     };
-    use lcrt_core::{Language, PipelineError, RunSummary, TranscriptionError};
+    use lcrt_core::{
+        Language, LanguageSelection, PipelineError, ProcessingMode, RunSummary, SessionOptions,
+        TranscriptionError, TranslationTargets,
+    };
     use lcrt_openai::credentials::{ApiKey, CredentialStatus};
     use lcrt_stt_whisper::WhisperBackendError;
     use lcrt_ui_gtk::{CredentialTone, EnteredApiKey, GtkCaptionSink};
@@ -1219,9 +1280,7 @@ mod tests {
     #[test]
     fn pending_offline_replacement_blocks_vocabulary_before_online_session_retires() {
         use super::{Controller, RunOverrides};
-        use lcrt_core::{
-            LanguageSelection, Preferences, ProcessingMode, SessionOptions, TranslationTargets,
-        };
+        use lcrt_core::Preferences;
         let (sink, _receiver) = GtkCaptionSink::bridge();
         let mut controller = Controller::new(
             RunOverrides::default(),
@@ -1233,7 +1292,7 @@ mod tests {
             None,
         );
         let (_sender, result) = sync_channel(1);
-        controller.state = ControllerState::Active(PipelineSession {
+        controller.state = ControllerState::Running(PipelineSession {
             startup: Arc::new(StartupGate::new()),
             result,
             worker: thread::spawn(|| {}),
@@ -1245,15 +1304,21 @@ mod tests {
             failures: LaneFailures::default(),
         });
         assert!(!controller.vocabulary_is_offline());
-        controller.pending_start = Some(SessionOptions {
-            mode: ProcessingMode::OfflineTranslation,
+        let options = |mode| SessionOptions {
+            mode,
             source_id: "fixture".into(),
             spoken_language: LanguageSelection::Auto,
             translation_targets: TranslationTargets::resolve(Some(Language::English), None, None),
-        });
+        };
+        // The newest replacement counts.
+        let replace = |controller: &mut Controller, mode| {
+            assert!(controller.state.replace_with(options(mode)).is_none());
+        };
+        replace(&mut controller, ProcessingMode::OfflineTranslation);
         assert!(controller.vocabulary_is_offline());
-        controller.pending_start.as_mut().unwrap().mode = ProcessingMode::Translation;
-        if let ControllerState::Active(session) = &mut controller.state {
+        replace(&mut controller, ProcessingMode::Translation);
+        assert!(!controller.vocabulary_is_offline());
+        if let ControllerState::Replacing(session, _) = &mut controller.state {
             session.offline = true;
         }
         assert!(controller.vocabulary_is_offline());
@@ -1321,7 +1386,7 @@ mod tests {
                 thread::yield_now();
             }
         });
-        let mut state = ControllerState::Active(PipelineSession {
+        let mut state = ControllerState::Running(PipelineSession {
             startup: Arc::clone(&startup),
             result,
             worker,
@@ -1339,6 +1404,81 @@ mod tests {
         assert!(matches!(state, ControllerState::Terminated));
     }
 
+    /// A session whose end is reported through the returned sender.
+    fn session() -> (
+        SyncSender<Result<RunSummary, SessionFailure>>,
+        PipelineSession,
+    ) {
+        let (ended, result) = sync_channel(1);
+        let session = PipelineSession {
+            startup: Arc::new(StartupGate::new()),
+            result,
+            worker: thread::spawn(|| {}),
+            backend_ready: Arc::new(AtomicBool::new(true)),
+            abandoned: Arc::new(AtomicBool::new(false)),
+            targets: None,
+            offline_source: None,
+            offline: false,
+            failures: LaneFailures::default(),
+        };
+        (ended, session)
+    }
+
+    fn microphone(id: &str) -> SessionOptions {
+        SessionOptions {
+            mode: ProcessingMode::OfflineCaptions,
+            source_id: id.to_owned(),
+            spoken_language: LanguageSelection::Auto,
+            translation_targets: TranslationTargets::resolve(None, None, None),
+        }
+    }
+
+    #[test]
+    fn a_replacement_waits_for_the_old_session_to_end() {
+        let (ended, running) = session();
+        let mut state = ControllerState::Running(running);
+        assert!(state.replace_with(microphone("a")).is_none());
+        // Changed again before the old session ended: only the last starts.
+        assert!(state.replace_with(microphone("b")).is_none());
+        let old = state.session().unwrap();
+        assert!(old.startup.is_cancelled());
+        assert!(old.abandoned.load(Ordering::Acquire), "it ends at once");
+        assert!(take_completed_session(&mut state).is_none());
+        ended.send(Ok(RunSummary::default())).unwrap();
+        let completed = take_completed_session(&mut state).unwrap();
+        assert_eq!(completed.replacement, Some(microphone("b")));
+        assert!(matches!(state, ControllerState::Idle));
+    }
+
+    #[test]
+    fn stop_forgets_a_replacement_and_start_overrides_a_stop() {
+        let (ended, running) = session();
+        let mut state = ControllerState::Running(running);
+        assert!(state.replace_with(microphone("a")).is_none());
+        assert!(state.stop());
+        assert!(state.stop(), "stopping twice is stopping");
+        assert!(matches!(state, ControllerState::Stopping(_)));
+        assert!(state.replace_with(microphone("b")).is_none());
+        assert!(state.stop());
+        ended.send(Ok(RunSummary::default())).unwrap();
+        let completed = take_completed_session(&mut state).unwrap();
+        assert_eq!(completed.replacement, None);
+        // Without a session, stop does nothing and start is immediate.
+        assert!(!state.stop());
+        assert_eq!(state.replace_with(microphone("c")), Some(microphone("c")));
+        assert!(matches!(state, ControllerState::Idle));
+    }
+
+    #[test]
+    fn a_stop_saves_the_last_captions_but_a_replacement_does_not_wait() {
+        let (_ended, running) = session();
+        let mut state = ControllerState::Running(running);
+        assert!(state.stop());
+        let stopping = state.session().unwrap();
+        assert!(stopping.startup.is_cancelled());
+        assert!(!stopping.abandoned.load(Ordering::Acquire));
+    }
+
     #[test]
     fn a_session_that_never_connected_is_reported_as_not_ready() {
         // An online session stopped before connecting completes normally, but
@@ -1346,7 +1486,7 @@ mod tests {
         for ready in [false, true] {
             let (result_sender, result) = sync_channel(1);
             result_sender.send(Ok(RunSummary::default())).unwrap();
-            let mut state = ControllerState::Active(PipelineSession {
+            let mut state = ControllerState::Running(PipelineSession {
                 startup: Arc::new(StartupGate::new()),
                 result,
                 worker: thread::spawn(|| {}),
@@ -1357,9 +1497,11 @@ mod tests {
                 offline: false,
                 failures: LaneFailures::default(),
             });
-            let (completed, backend_ready) = take_completed_session(&mut state).unwrap();
-            assert!(completed.is_ok());
-            assert_eq!(backend_ready, ready);
+            let completed = take_completed_session(&mut state).unwrap();
+            assert!(completed.result.is_ok());
+            assert_eq!(completed.backend_ready, ready);
+            assert!(completed.replacement.is_none());
+            assert!(matches!(state, ControllerState::Idle));
         }
     }
 
@@ -1399,7 +1541,7 @@ mod tests {
     fn a_refused_language_takes_the_banner_from_the_save_warning() {
         use super::{Controller, RunOverrides};
         use crate::settings::SettingsStore;
-        use lcrt_core::{Preferences, TargetChange, TranslationTargets};
+        use lcrt_core::{Preferences, TargetChange};
         use lcrt_openai::lanes::TargetControl;
         let directory =
             std::env::temp_dir().join(format!("lcrt-controller-banner-{}", std::process::id()));
@@ -1419,7 +1561,7 @@ mod tests {
             None,
         );
         let (_sender, result) = sync_channel(1);
-        controller.state = ControllerState::Active(PipelineSession {
+        controller.state = ControllerState::Running(PipelineSession {
             startup: Arc::new(StartupGate::new()),
             result,
             worker: thread::spawn(|| {}),
