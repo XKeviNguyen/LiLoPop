@@ -49,6 +49,12 @@
   </supports>
   <content_rating type="oars-1.1"/>
   <releases>
+    <release version="2.1.1" date="2026-12-29">
+      <description>
+        <p>Errors and status messages no longer hide or replace each other, and
+          captions that stop unexpectedly now say so.</p>
+      </description>
+    </release>
     <release version="2.1.0" date="2026-12-28">
       <description>
         <p>Far more accurate offline captions in eight languages, offline
