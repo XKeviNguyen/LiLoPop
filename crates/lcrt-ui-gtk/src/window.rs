@@ -22,8 +22,8 @@ use crate::{
     lane_controls::{LaneAction, LaneControls, changed_targets},
     preferences::{PreferencesShared, PreferencesWindow},
     presentation::{
-        SessionPhase, active_status, caption_css, lane_layout, merge_target_statuses,
-        open_sessions, preferred_source_index, privacy_notice, source_label, translation_status,
+        Banner, SessionPhase, caption_css, lane_layout, merge_target_statuses, open_sessions,
+        preferred_source_index, privacy_notice, shown_status, source_label, translation_status,
     },
     theme::{palette, theme_css},
 };
@@ -164,6 +164,8 @@ struct CaptionWindow {
     error: gtk::Label,
     error_settings: gtk::Button,
     error_revealer: gtk::Revealer,
+    /// Whose message the error banner shows.
+    banner: Cell<Banner>,
     captions: CaptionViews,
     vocabulary: OnceCell<Rc<Vocabulary>>,
     /// The one stylesheet of every LILOPOP window: theme and caption style.
@@ -338,6 +340,7 @@ impl CaptionWindow {
                 error,
                 error_settings,
                 error_revealer,
+                banner: Cell::new(Banner::Hidden),
                 captions,
                 vocabulary: OnceCell::new(),
                 css,
@@ -813,7 +816,7 @@ impl CaptionWindow {
                         return;
                     };
                     this.remember(&options);
-                    this.hide_error();
+                    this.set_banner(Banner::Hidden);
                     if this.send(CaptionUiAction::Start(options.clone())) {
                         *this.session.borrow_mut() = Some(options);
                         this.set_phase(SessionPhase::Starting);
@@ -994,14 +997,21 @@ impl CaptionWindow {
         }
     }
 
+    /// Shows an error of the window's own.
     fn show_error(&self, message: &str, needs_settings: bool) {
-        self.error.set_text(message);
-        self.error_settings.set_visible(needs_settings);
-        self.error_revealer.set_reveal_child(true);
+        self.show_banner(Banner::Window, message, needs_settings);
     }
 
-    fn hide_error(&self) {
-        self.error_revealer.set_reveal_child(false);
+    fn show_banner(&self, banner: Banner, message: &str, needs_settings: bool) {
+        self.error.set_text(message);
+        self.error_settings.set_visible(needs_settings);
+        self.set_banner(banner);
+    }
+
+    fn set_banner(&self, banner: Banner) {
+        self.banner.set(banner);
+        self.error_revealer
+            .set_reveal_child(banner != Banner::Hidden);
     }
 
     fn poll_events(self: &Rc<Self>, events: GtkCaptionReceiver) {
@@ -1034,6 +1044,7 @@ impl CaptionWindow {
                 if let Some(options) = presentation.started {
                     // The controller says what actually started.
                     *this.session.borrow_mut() = Some(options);
+                    this.set_banner(this.banner.get().session_started());
                 }
                 if let Some(targets) = presentation.session_targets {
                     if let Some(session) = this.session.borrow_mut().as_mut() {
@@ -1085,12 +1096,10 @@ impl CaptionWindow {
                     );
                     this.captions.show(snapshot.caption());
                 }
-                if let Some(status) = presentation.status {
-                    let status = if status == "Listening…" {
-                        active_status(this.selected_mode()).to_owned()
-                    } else {
-                        status
-                    };
+                if let Some(status) = presentation
+                    .status
+                    .and_then(|status| shown_status(this.phase.get(), status, this.selected_mode()))
+                {
                     this.status.set_text(&status);
                 }
                 // A translation's status follows its targets' own.
@@ -1100,8 +1109,10 @@ impl CaptionWindow {
             }
             if let Some(error) = update.error {
                 match error {
-                    Some(message) => this.show_error(&message, update.error_needs_settings),
-                    None => this.hide_error(),
+                    Some(message) => {
+                        this.show_banner(Banner::Controller, &message, update.error_needs_settings)
+                    }
+                    None => this.set_banner(this.banner.get().controller_cleared()),
                 }
             }
             if let Some(view) = update.credential {

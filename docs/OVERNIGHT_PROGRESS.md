@@ -1,6 +1,28 @@
 # Overnight Progress
 
-Updated: 2026-12-28 (Asia/Ho_Chi_Minh)
+Updated: 2026-12-29 (Asia/Ho_Chi_Minh)
+
+## 2026-12-29 — states that hid or replaced messages
+
+Branch `fix/session-state-bugs`, from `develop` after 2.1.0 (PR #42 brought
+2.1.0 into `main`).
+
+- **Fixed:** the last captions no longer turn "Stopping…" back into
+  "Listening…"; saving settings again no longer hides a caption history error,
+  or a refused language; a crashed Online session or translation worker now ends
+  the session with an error instead of going quiet; the History window says
+  "Loading history…" and "Search stopped" instead of claiming to be empty.
+- **Not a bug after all:** the window is `Running` while the model loads. That
+  phase means the controller has the session, which live chip changes need; only
+  its comment was wrong.
+- **Verified:** fmt, clippy, 353 workspace tests (each new test failed first),
+  packaging tests. On a virtual display with real speech, installed 2.1.0 went
+  "Stopping…" → "Final" → "Stopped" and lost the history error after a good
+  save; the fixed release build did neither. The two crashes, "Loading history…"
+  and "Search stopped" are covered by unit tests only.
+- **Open:** offline sentences and drafts, the session's life cycle, the error
+  banner and the online session are still spread over flags and counters; each is
+  to become one enum in its own PR.
 
 ## 2026-12-28 — offline captions and translation in all languages
 
