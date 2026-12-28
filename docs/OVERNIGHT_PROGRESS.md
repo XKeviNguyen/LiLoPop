@@ -20,9 +20,18 @@ Branch `fix/session-state-bugs`, from `develop` after 2.1.0 (PR #42 brought
   "Stopping…" → "Final" → "Stopped" and lost the history error after a good
   save; the fixed release build did neither. The two crashes, "Loading history…"
   and "Search stopped" are covered by unit tests only.
-- **Open:** offline sentences and drafts, the session's life cycle, the error
-  banner and the online session are still spread over flags and counters; each is
-  to become one enum in its own PR.
+- **Then made explicit,** one branch and PR each, stacked on the fixes and with
+  the behaviour kept: offline sentences and drafts
+  (`offline_translation/sentences.rs`), the controller's stopping and replacing,
+  the error banner (`error_banner.rs`), the online session. An independent
+  review of all of it found one regression in the fixes (a history error hidden
+  by its own session's start), fixed with a test.
+- **Flaky tests fixed:** two source-lane tests expected a translation in the same
+  update as its words, though they arrive as separate messages. One failed in CI;
+  a delay between the messages made both fail on `develop` too.
+- **Open:** a start that finds no audio source now returns the window to Ready;
+  that path has no test, and cannot be reached while the source list is fixed.
+  Online modes were not tried with the real service.
 
 ## 2026-12-28 — offline captions and translation in all languages
 
