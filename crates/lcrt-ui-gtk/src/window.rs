@@ -9,21 +9,23 @@ use std::{
 use gtk::{gdk, glib, prelude::*};
 use gtk4_layer_shell::{Edge, KeyboardMode, Layer, LayerShell};
 use lcrt_core::{
-    AudioSourceDescriptor, Language, LanguageSelection, Preferences, ProcessingMode,
-    SessionOptions, TargetChange, TargetStatus, TranslationTargets,
+    AppearancePreferences, AudioSourceDescriptor, Language, LanguageSelection, Preferences,
+    ProcessingMode, SessionOptions, TargetChange, TargetStatus, TranslationTargets,
 };
 use libadwaita as adw;
 use tracing::{debug, info};
 
 use crate::{
-    CaptionUiAction, CredentialView, GtkCaptionReceiver,
+    CaptionUiAction, CredentialView, GtkCaptionReceiver, HistoryStatus,
     captions::{CaptionViews, Vocabulary},
+    history::HistoryWindow,
     lane_controls::{LaneAction, LaneControls},
     preferences::{PreferencesShared, PreferencesWindow},
     presentation::{
         SessionPhase, active_status, caption_css, lane_layout, merge_target_statuses,
         open_sessions, preferred_source_index, privacy_notice, source_label, translation_status,
     },
+    theme::{palette, theme_css},
 };
 
 const NORMAL_APPLICATION_ID: &str = "io.github.hoangnguyen7474.Lcrt";
@@ -46,6 +48,8 @@ pub struct CaptionUiOptions {
     pub preferences: Preferences,
     /// Whether `--model` or `LCRT_MODEL_PATH` overrides the chosen model.
     pub model_overridden: bool,
+    /// Where caption history is saved, if a data directory is known.
+    pub history_dir: Option<std::path::PathBuf>,
 }
 
 /// GTK application identity for the current process.
@@ -74,6 +78,7 @@ impl Default for CaptionUiOptions {
             sources: Vec::new(),
             preferences: Preferences::default(),
             model_overridden: false,
+            history_dir: None,
         }
     }
 }
@@ -106,17 +111,18 @@ pub fn run_caption_ui(
     application.run_with_args(&[application_id])
 }
 
-/// Dropdown items as plain labels, optionally ellipsized at the end.
-fn label_factory(ellipsize: bool) -> gtk::SignalListItemFactory {
+/// Dropdown items as plain labels. With `min_chars`, a label narrower than
+/// its text is ellipsized at the end, down to that many characters.
+fn label_factory(min_chars: Option<i32>) -> gtk::SignalListItemFactory {
     let factory = gtk::SignalListItemFactory::new();
     factory.connect_setup(move |_, item| {
         let Some(item) = item.downcast_ref::<gtk::ListItem>() else {
             return;
         };
         let label = gtk::Label::builder().xalign(0.0).build();
-        if ellipsize {
+        if let Some(min_chars) = min_chars {
             label.set_ellipsize(gtk::pango::EllipsizeMode::End);
-            label.set_width_chars(12);
+            label.set_width_chars(min_chars);
         }
         item.set_child(Some(&label));
     });
@@ -160,6 +166,8 @@ struct CaptionWindow {
     error_revealer: gtk::Revealer,
     captions: CaptionViews,
     vocabulary: OnceCell<Rc<Vocabulary>>,
+    /// The one stylesheet of every LILOPOP window: theme and caption style.
+    /// Each change replaces its contents.
     css: gtk::CssProvider,
     actions: SyncSender<CaptionUiAction>,
     last_credential: RefCell<Option<CredentialView>>,
@@ -171,6 +179,10 @@ struct CaptionWindow {
     session: RefCell<Option<SessionOptions>>,
     /// What each target of the running session reported last.
     target_statuses: RefCell<Vec<(Language, TargetStatus)>>,
+    /// Opens caption history; its look says whether history is saving.
+    history_button: gtk::Button,
+    history_dir: Option<std::path::PathBuf>,
+    history_window: OnceCell<Rc<HistoryWindow>>,
 }
 
 impl CaptionWindow {
@@ -192,6 +204,10 @@ impl CaptionWindow {
 
         let mode = gtk::DropDown::from_strings(&ProcessingMode::ALL.map(ProcessingMode::label));
         mode.set_tooltip_text(Some("Processing mode"));
+        // The control row must fit narrow and scaled screens: its labels
+        // shorten before the row pushes Stop and Settings off-screen.
+        mode.set_factory(Some(&label_factory(Some(6))));
+        mode.set_list_factory(Some(&label_factory(None)));
         mode.update_property(&[gtk::accessible::Property::Label("Processing mode")]);
         let source_labels: Vec<String> = options.sources.iter().map(source_label).collect();
         let source = gtk::DropDown::new(Some(string_list(&source_labels)), None::<gtk::Expression>);
@@ -200,8 +216,8 @@ impl CaptionWindow {
         source.set_hexpand(true);
         // A long device name must not force the caption window wider; the
         // popup list still shows full names.
-        source.set_factory(Some(&label_factory(true)));
-        source.set_list_factory(Some(&label_factory(false)));
+        source.set_factory(Some(&label_factory(Some(6))));
+        source.set_list_factory(Some(&label_factory(None)));
         let language_labels: Vec<String> = std::iter::once("Auto".to_owned())
             .chain(
                 Language::ALL
@@ -216,7 +232,12 @@ impl CaptionWindow {
         let start = gtk::Button::with_label("Start");
         start.add_css_class("suggested-action");
         start.set_tooltip_text(Some("Start or stop captions"));
-        let status = gtk::Label::new(Some("Ready"));
+        let status = gtk::Label::builder()
+            .label("Ready")
+            .ellipsize(gtk::pango::EllipsizeMode::End)
+            .width_chars(3)
+            .build();
+        status.connect_label_notify(|status| status.set_tooltip_text(Some(&status.label())));
         status.add_css_class("dim-label");
         let settings = gtk::Button::from_icon_name("emblem-system-symbolic");
         settings.set_tooltip_text(Some("Settings"));
@@ -224,6 +245,7 @@ impl CaptionWindow {
 
         let controls = gtk::Box::new(gtk::Orientation::Horizontal, 8);
         controls.set_margin_top(10);
+        controls.add_css_class("session-controls");
         for widget in [
             mode.upcast_ref::<gtk::Widget>(),
             source.upcast_ref(),
@@ -243,10 +265,10 @@ impl CaptionWindow {
             .xalign(0.0)
             .hexpand(true)
             .build();
-        error.add_css_class("error");
         let error_settings = gtk::Button::with_label("Open Settings");
         error_settings.set_valign(gtk::Align::Center);
         let error_row = gtk::Box::new(gtk::Orientation::Horizontal, 8);
+        error_row.add_css_class("error-banner");
         error_row.append(&error);
         error_row.append(&error_settings);
         let error_revealer = gtk::Revealer::builder()
@@ -265,8 +287,14 @@ impl CaptionWindow {
         content.append(&controls);
         content.append(&notice);
 
+        let history_button = gtk::Button::from_icon_name("document-open-recent-symbolic");
+        history_button.add_css_class("flat");
+        history_button.update_property(&[gtk::accessible::Property::Label("Caption history")]);
+        history_button.set_visible(options.history_dir.is_some());
+        let header = adw::HeaderBar::new();
+        header.pack_start(&history_button);
         let toolbar = adw::ToolbarView::new();
-        toolbar.add_top_bar(&adw::HeaderBar::new());
+        toolbar.add_top_bar(&header);
         toolbar.set_content(Some(&content));
         let appearance = preferences.borrow().appearance.clone();
         let window = adw::ApplicationWindow::builder()
@@ -294,6 +322,7 @@ impl CaptionWindow {
                     actions.clone(),
                     apply,
                     options.model_overridden,
+                    options.history_dir.clone(),
                 ),
                 preferences,
                 preferences_window: OnceCell::new(),
@@ -317,6 +346,9 @@ impl CaptionWindow {
                 updating_controls: Cell::new(false),
                 session: RefCell::new(None),
                 target_statuses: RefCell::new(Vec::new()),
+                history_button: history_button.clone(),
+                history_dir: options.history_dir.clone(),
+                history_window: OnceCell::new(),
             }
         });
 
@@ -348,6 +380,24 @@ impl CaptionWindow {
 
         this.initialize_controls();
         this.apply_preferences(&this.preferences.borrow().clone());
+        let initial = if this.preferences.borrow().history.enabled {
+            HistoryStatus::Ready
+        } else {
+            HistoryStatus::Off
+        };
+        this.show_history_status(&initial);
+        let weak = Rc::downgrade(&this);
+        history_button.connect_clicked(move |_| {
+            if let Some(this) = weak.upgrade() {
+                this.open_history();
+            }
+        });
+        let weak = Rc::downgrade(&this);
+        adw::StyleManager::default().connect_high_contrast_notify(move |_| {
+            if let Some(this) = weak.upgrade() {
+                this.apply_style(&this.preferences.borrow().appearance);
+            }
+        });
         this.connect_controls(&settings);
         if options.sources.is_empty() {
             this.show_error(
@@ -760,6 +810,94 @@ impl CaptionWindow {
         });
     }
 
+    fn open_history(self: &Rc<Self>) {
+        let Some(dir) = &self.history_dir else {
+            return;
+        };
+        let history = self.history_window.get_or_init(|| {
+            let weak = Rc::downgrade(self);
+            let history = HistoryWindow::new(
+                &self.window,
+                lcrt_core::history::HistoryStore::new(dir),
+                move || {
+                    if let Some(this) = weak.upgrade() {
+                        this.open_preferences(Some("privacy"));
+                    }
+                },
+            );
+            history.set_status(&self.shared.history.borrow());
+            history
+        });
+        history.present();
+    }
+
+    /// Shows what history is doing on its button, in Settings and in the
+    /// History window. A failure is also shown once in the banner; captions
+    /// carry on either way.
+    fn show_history_status(&self, status: &HistoryStatus) {
+        let (icon, tooltip, recording) = match status {
+            HistoryStatus::Off => (
+                "document-open-recent-symbolic",
+                "Caption history (saving is off)".to_owned(),
+                false,
+            ),
+            HistoryStatus::Ready => (
+                "document-open-recent-symbolic",
+                "Caption history (saving is on)".to_owned(),
+                false,
+            ),
+            HistoryStatus::Recording(_) => (
+                "media-record-symbolic",
+                "Caption history — saving this session".to_owned(),
+                true,
+            ),
+            HistoryStatus::Unsupported => (
+                "document-open-recent-symbolic",
+                "Caption history — this mode can't be saved yet".to_owned(),
+                false,
+            ),
+            HistoryStatus::StorageFull => (
+                "dialog-warning-symbolic",
+                "Caption history is full — not saving. Free space in Settings.".to_owned(),
+                false,
+            ),
+            HistoryStatus::Failed(message) => (
+                "dialog-warning-symbolic",
+                format!("Caption history isn't saving: {message}"),
+                false,
+            ),
+        };
+        self.history_button.set_icon_name(icon);
+        self.history_button.set_tooltip_text(Some(&tooltip));
+        if recording {
+            self.history_button.add_css_class("history-recording");
+        } else {
+            self.history_button.remove_css_class("history-recording");
+        }
+        let previous = self.shared.history.replace(status.clone());
+        if previous != *status {
+            match status {
+                HistoryStatus::StorageFull => self.show_error(
+                    "Caption history reached its storage limit, so this session isn't being \
+                     saved. Captions continue. Delete old sessions or raise the limit in \
+                     Settings → History & Privacy.",
+                    false,
+                ),
+                HistoryStatus::Failed(message) => self.show_error(
+                    &format!("Caption history couldn't be saved ({message}). Captions continue."),
+                    false,
+                ),
+                _ => {}
+            }
+        }
+        if let Some(history) = self.history_window.get() {
+            history.set_status(status);
+        }
+        if let Some(preferences) = self.preferences_window.get() {
+            preferences.set_history_status(status);
+        }
+    }
+
     fn open_preferences(self: &Rc<Self>, page: Option<&str>) {
         let preferences = self
             .preferences_window
@@ -773,9 +911,28 @@ impl CaptionWindow {
         }
     }
 
+    /// Styles every LILOPOP window: the theme, and the caption style. Only
+    /// presentation changes; the session is not touched.
+    fn apply_style(&self, appearance: &AppearancePreferences) {
+        let style = adw::StyleManager::default();
+        let high_contrast = style.is_high_contrast();
+        // High contrast keeps the desktop's own light or dark choice.
+        style.set_color_scheme(if high_contrast {
+            adw::ColorScheme::Default
+        } else if palette(appearance.theme).dark {
+            adw::ColorScheme::ForceDark
+        } else {
+            adw::ColorScheme::ForceLight
+        });
+        let variables = adw::major_version() > 1 || adw::minor_version() >= 6;
+        let mut css = theme_css(appearance.theme, high_contrast, variables);
+        css.push_str(&caption_css(appearance, high_contrast));
+        self.css.load_from_data(&css);
+    }
+
     fn apply_preferences(self: &Rc<Self>, preferences: &Preferences) {
         let appearance = &preferences.appearance;
-        self.css.load_from_data(&caption_css(appearance));
+        self.apply_style(appearance);
         self.window
             .set_default_size(appearance.width, appearance.height);
         self.sync_language();
@@ -917,6 +1074,9 @@ impl CaptionWindow {
             }
             if let (Some(outcome), Some(vocabulary)) = (update.vocabulary, this.vocabulary.get()) {
                 vocabulary.deliver(outcome);
+            }
+            if let Some(status) = update.history {
+                this.show_history_status(&status);
             }
             if update.quit {
                 if let Some(application) = &application {
