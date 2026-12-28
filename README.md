@@ -272,9 +272,18 @@ The Debian package is built for the Ubuntu release it is built on. It needs
 `libgtk4-layer-shell0`, which Ubuntu packages from 24.10 onward. Ubuntu 26.04
 LTS is the tested release.
 
+On Ubuntu 26.04, download the `.deb` from
+[Releases](https://github.com/XKeviNguyen/LiLoPop/releases) and install it:
+
 ```sh
-scripts/build-deb.sh            # prints target/debian/lcrt_2.0.0_amd64.deb
-sudo apt install ./target/debian/lcrt_2.0.0_amd64.deb
+sudo apt install ./lcrt_2.1.0_amd64.deb
+```
+
+Or build it yourself:
+
+```sh
+scripts/build-deb.sh            # prints target/debian/lcrt_2.1.0_amd64.deb
+sudo apt install ./target/debian/lcrt_2.1.0_amd64.deb
 ```
 
 To replace an installed build of the same version, add `--reinstall`. A
