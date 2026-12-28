@@ -44,10 +44,8 @@ pub(crate) struct HistoryWindow {
     store: HistoryStore,
     open_settings: Box<dyn Fn()>,
     status: RefCell<HistoryStatus>,
-    /// The last library read, or why it couldn't be read.
-    library: RefCell<Result<Library, String>>,
-    /// Sessions matching the search; `None` shows every session.
-    found: RefCell<Option<Vec<SessionId>>>,
+    sessions: RefCell<Sessions>,
+    found: RefCell<Search>,
     list_generation: Cell<u64>,
     search_generation: Cell<u64>,
     search_cancel: RefCell<Arc<AtomicBool>>,
@@ -182,8 +180,8 @@ impl HistoryWindow {
                 store,
                 open_settings: Box::new(open_settings),
                 status: RefCell::new(HistoryStatus::Off),
-                library: RefCell::new(Ok(Library::default())),
-                found: RefCell::new(None),
+                sessions: RefCell::new(Sessions::Loading),
+                found: RefCell::new(Search::All),
                 list_generation: Cell::new(0),
                 search_generation: Cell::new(0),
                 search_cancel: RefCell::new(Arc::new(AtomicBool::new(false))),
@@ -258,10 +256,10 @@ impl HistoryWindow {
             if this.list_generation.get() != generation {
                 return;
             }
-            *this.library.borrow_mut() = match result {
-                Ok(Ok(library)) => Ok(library),
-                Ok(Err(error)) => Err(error.kind().to_string()),
-                Err(_) => Err("reading stopped unexpectedly".to_owned()),
+            *this.sessions.borrow_mut() = match result {
+                Ok(Ok(library)) => Sessions::Read(library),
+                Ok(Err(error)) => Sessions::Unreadable(error.kind().to_string()),
+                Err(_) => Sessions::Unreadable("reading stopped unexpectedly".to_owned()),
             };
             this.start_search();
         });
@@ -273,12 +271,12 @@ impl HistoryWindow {
         self.search_cancel.borrow().store(true, Ordering::Relaxed);
         let generation = bump(&self.search_generation);
         let query = self.search.text().trim().to_owned();
-        let library = match &*self.library.borrow() {
-            Ok(library) if !query.is_empty() => Some(library.clone()),
+        let library = match &*self.sessions.borrow() {
+            Sessions::Read(library) if !query.is_empty() => Some(library.clone()),
             _ => None,
         };
         let Some(library) = library else {
-            self.found.replace(None);
+            self.found.replace(Search::All);
             self.render();
             return;
         };
@@ -293,7 +291,8 @@ impl HistoryWindow {
             if this.search_generation.get() != generation {
                 return;
             }
-            this.found.replace(Some(found.unwrap_or_default()));
+            this.found
+                .replace(found.map_or(Search::Failed, Search::Matching));
             this.render();
         });
     }
@@ -314,15 +313,18 @@ impl HistoryWindow {
         while let Some(child) = self.groups.first_child() {
             self.groups.remove(&child);
         }
-        let library = self.library.borrow();
-        let library = match &*library {
-            Ok(library) => library,
-            Err(kind) => {
-                self.off_note.set_visible(false);
-                self.unreadable_note.set_visible(false);
-                self.show_empty("History can't be read", &format!("Error: {kind}."), false);
-                return;
-            }
+        let sessions = self.sessions.borrow();
+        let found = self.found.borrow();
+        let query = self.search.text();
+        let show_empty = || {
+            let off = status == HistoryStatus::Off;
+            self.show_empty(&empty_page(&sessions, &found, off, query.trim()));
+        };
+        let Sessions::Read(library) = &*sessions else {
+            self.off_note.set_visible(false);
+            self.unreadable_note.set_visible(false);
+            show_empty();
+            return;
         };
         self.off_note
             .set_visible(status == HistoryStatus::Off && !library.sessions.is_empty());
@@ -330,35 +332,13 @@ impl HistoryWindow {
             .set_label(&unreadable_label(library.unreadable));
         self.unreadable_note.set_visible(library.unreadable > 0);
 
-        let found = self.found.borrow();
         let visible: Vec<&SessionSummary> = library
             .sessions
             .iter()
-            .filter(|summary| found.as_ref().is_none_or(|ids| ids.contains(&summary.id)))
+            .filter(|summary| found.lists(&summary.id))
             .collect();
         if visible.is_empty() {
-            if found.is_some() {
-                let query = self.search.text();
-                let description = format!(
-                    "No saved transcript contains “{}”.",
-                    glib::markup_escape_text(query.trim())
-                );
-                self.show_empty("No matches", &description, false);
-            } else if status == HistoryStatus::Off {
-                self.show_empty(
-                    "Caption history is off",
-                    "Turn on “Save caption history” in Settings to keep the text of future \
-                     sessions on this device. Earlier sessions weren't saved and can't be \
-                     recovered.",
-                    true,
-                );
-            } else {
-                self.show_empty(
-                    "No saved sessions yet",
-                    "Start captions and they will appear here.",
-                    false,
-                );
-            }
+            show_empty();
         } else {
             self.stack.set_visible_child_name("list");
             let now = glib::DateTime::now_local().ok();
@@ -404,10 +384,10 @@ impl HistoryWindow {
         }
     }
 
-    fn show_empty(&self, title: &str, description: &str, settings: bool) {
-        self.empty.set_title(title);
-        self.empty.set_description(Some(description));
-        self.empty_settings.set_visible(settings);
+    fn show_empty(&self, page: &EmptyPage) {
+        self.empty.set_title(page.title);
+        self.empty.set_description(Some(&page.description));
+        self.empty_settings.set_visible(page.settings);
         self.stack.set_visible_child_name("empty");
     }
 
@@ -1253,6 +1233,78 @@ fn day_heading(day: &str, today: &str, yesterday: &str, date: &str) -> String {
     }
 }
 
+/// What the History window knows about the saved sessions.
+enum Sessions {
+    /// The first read has not finished.
+    Loading,
+    Read(Library),
+    /// They couldn't be read, and why.
+    Unreadable(String),
+}
+
+/// Which saved sessions are listed.
+enum Search {
+    /// Every session: there is no query.
+    All,
+    Matching(Vec<SessionId>),
+    /// The search itself stopped.
+    Failed,
+}
+
+impl Search {
+    fn lists(&self, id: &SessionId) -> bool {
+        match self {
+            Self::All => true,
+            Self::Matching(ids) => ids.contains(id),
+            Self::Failed => false,
+        }
+    }
+}
+
+/// The page shown instead of the list when it has no session to show.
+#[derive(Debug, Eq, PartialEq)]
+struct EmptyPage {
+    title: &'static str,
+    /// Pango markup.
+    description: String,
+    /// Offers the way to Settings.
+    settings: bool,
+}
+
+fn empty_page(sessions: &Sessions, search: &Search, off: bool, query: &str) -> EmptyPage {
+    let page = |title, description: &str| EmptyPage {
+        title,
+        description: description.to_owned(),
+        settings: false,
+    };
+    match (sessions, search) {
+        (Sessions::Unreadable(kind), _) => {
+            page("History can't be read", &format!("Error: {kind}."))
+        }
+        (Sessions::Loading, _) => page("Loading history…", ""),
+        (_, Search::Failed) => page("Search stopped", "Change the search to try again."),
+        (_, Search::Matching(_)) => page(
+            "No matches",
+            &format!(
+                "No saved transcript contains “{}”.",
+                glib::markup_escape_text(query)
+            ),
+        ),
+        _ if off => EmptyPage {
+            title: "Caption history is off",
+            description: "Turn on “Save caption history” in Settings to keep the text of future \
+                          sessions on this device. Earlier sessions weren't saved and can't be \
+                          recovered."
+                .to_owned(),
+            settings: true,
+        },
+        _ => page(
+            "No saved sessions yet",
+            "Start captions and they will appear here.",
+        ),
+    }
+}
+
 fn library_footer(sessions: usize, bytes: u64) -> String {
     let noun = if sessions == 1 { "session" } else { "sessions" };
     format!("{sessions} {noun} · {:.1} MB", bytes as f64 / 1_000_000.0)
@@ -1374,6 +1426,35 @@ mod tests {
         );
         let date = glib::DateTime::from_unix_utc(1_760_000_000).unwrap();
         assert_eq!(date.format("%a %-d %b %Y").unwrap(), "Thu 9 Oct 2025");
+    }
+
+    #[test]
+    fn an_empty_list_says_why_it_is_empty() {
+        let title = |sessions, search, off| empty_page(&sessions, &search, off, "xin").title;
+        let read = || Sessions::Read(Library::default());
+        // Nothing is known until the first read ends.
+        assert_eq!(
+            title(Sessions::Loading, Search::All, false),
+            "Loading history…"
+        );
+        assert_eq!(
+            title(Sessions::Loading, Search::All, true),
+            "Loading history…"
+        );
+        assert_eq!(title(read(), Search::All, false), "No saved sessions yet");
+        assert_eq!(title(read(), Search::All, true), "Caption history is off");
+        assert_eq!(
+            title(read(), Search::Matching(Vec::new()), false),
+            "No matches"
+        );
+        // A search that broke says nothing about what is saved.
+        assert_eq!(title(read(), Search::Failed, false), "Search stopped");
+        assert_eq!(
+            title(Sessions::Unreadable("denied".into()), Search::All, false),
+            "History can't be read"
+        );
+        let page = empty_page(&read(), &Search::Matching(Vec::new()), false, "<b>");
+        assert!(page.description.contains("&lt;b&gt;"), "{page:?}");
     }
 
     #[test]
