@@ -36,6 +36,7 @@ use lcrt_ui_gtk::{
 use tracing::{error, info, warn};
 
 use crate::{
+    error_banner::{ErrorBanner, LaneErrors},
     history::History,
     models::{SpeechModel, speech_model},
     offline_translation::{LocalTranslation, UNSUPPORTED, supports},
@@ -208,83 +209,8 @@ struct PipelineSession {
     offline: bool,
     /// A fixed spoken language restricts local live additions to shipped pairs.
     offline_source: Option<Option<Language>>,
-    /// Its targets whose session failed, shown in the error banner.
-    failures: LaneFailures,
-}
-
-/// The targets of a translation session whose own session failed, and what
-/// the error banner says about each. A target that recovers, or is removed,
-/// retires its failure, so the banner never reports a lane that works again.
-/// Only a banner that still shows a lane failure is changed by that.
-#[derive(Clone, Default)]
-struct LaneFailures(Arc<Mutex<FailedLanes>>);
-
-#[derive(Default)]
-struct FailedLanes {
-    failures: Vec<(Language, String)>,
-    /// The banner shows the newest of `failures`, not a later error.
-    shown: bool,
-    /// What the banner shows once no lane failure is left: the controller's
-    /// warning that settings are not saved, while that is true.
-    fallback: Option<String>,
-}
-
-impl LaneFailures {
-    /// Records that `target`'s session failed with `message`.
-    fn failed(&self, target: Language, message: String, sink: &GtkCaptionSink) {
-        if let Ok(mut lanes) = self.0.lock() {
-            lanes.failures.retain(|(language, _)| *language != target);
-            lanes.failures.push((target, message.clone()));
-            lanes.shown = true;
-        }
-        notify_ui(sink.show_error(message));
-    }
-
-    /// Sets what the banner returns to once no lane failure is left.
-    fn set_fallback(&self, fallback: Option<String>) {
-        if let Ok(mut lanes) = self.0.lock() {
-            lanes.fallback = fallback;
-        }
-    }
-
-    /// Whether the banner shows a lane failure.
-    fn shown(&self) -> bool {
-        self.0.lock().is_ok_and(|lanes| lanes.shown)
-    }
-
-    /// Another error replaced the banner; retiring a failure leaves it.
-    fn banner_replaced(&self) {
-        if let Ok(mut lanes) = self.0.lock() {
-            lanes.shown = false;
-        }
-    }
-
-    /// `target` translates again or is gone: shows the newest failure left,
-    /// or clears the banner.
-    fn retire(&self, target: Language, sink: &GtkCaptionSink) {
-        if let Some(banner) = self.retired(target) {
-            notify_ui(match banner {
-                Some(message) => sink.show_error(message),
-                None => sink.clear_error(),
-            });
-        }
-    }
-
-    /// What the banner should show once `target` no longer failed: the
-    /// newest failure left, else the fallback, else nothing. `None` leaves
-    /// the banner as it is: `target` had not failed, or the banner shows
-    /// another error.
-    fn retired(&self, target: Language) -> Option<Option<String>> {
-        let mut lanes = self.0.lock().ok()?;
-        let before = lanes.failures.len();
-        lanes.failures.retain(|(language, _)| *language != target);
-        if lanes.failures.len() == before || !lanes.shown {
-            return None;
-        }
-        let newest = lanes.failures.last().map(|(_, message)| message.clone());
-        lanes.shown = newest.is_some();
-        Some(newest.or_else(|| lanes.fallback.clone()))
-    }
+    /// Reports its targets whose session failed.
+    failures: LaneErrors,
 }
 
 /// The one session the controller owns, and what happens to it.
@@ -405,12 +331,10 @@ pub(crate) struct Controller {
     vocabulary_cache: Arc<Mutex<VocabularyCache>>,
     vocabulary_lookups: Arc<AtomicUsize>,
     credential_actions: CredentialActions,
-    /// Why the last write of `preferences` failed. Retried on the next change
-    /// and at shutdown, and kept on screen until a write succeeds.
-    preferences_save_error: Option<String>,
-    /// Whether the window's error banner currently shows that save warning,
-    /// so a later successful save clears only the warning.
-    save_warning_shown: bool,
+    /// The window's error banner. It also remembers that the last write of
+    /// `preferences` failed, which is retried on the next change and at
+    /// shutdown.
+    banner: ErrorBanner,
     state: ControllerState,
     generation: SessionGeneration,
     history: Option<History>,
@@ -429,15 +353,14 @@ impl Controller {
         Self {
             overrides,
             sources,
-            sink,
             preferences,
             store,
             credentials: Credentials::new(KeyringStore, environment_key.as_deref()),
             vocabulary_cache: Arc::new(Mutex::new(VocabularyCache::default())),
             vocabulary_lookups: Arc::new(AtomicUsize::new(0)),
             credential_actions: CredentialActions::default(),
-            preferences_save_error: None,
-            save_warning_shown: false,
+            banner: ErrorBanner::new(sink.clone()),
+            sink,
             state: ControllerState::Idle,
             generation: SessionGeneration::default(),
             history,
@@ -497,7 +420,7 @@ impl Controller {
                     }
                 }
                 Ok(CaptionUiAction::Shutdown) | Err(RecvTimeoutError::Disconnected) => {
-                    if self.preferences_save_error.is_some() {
+                    if self.banner.unsaved() {
                         self.persist_preferences();
                     }
                     request_controller_shutdown(&mut self.state);
@@ -539,20 +462,6 @@ impl Controller {
         }
     }
 
-    /// Shows an error in the window's banner, replacing whatever it showed.
-    fn show_error(&mut self, message: impl Into<String>, needs_settings: bool) {
-        self.save_warning_shown = false;
-        if let Some(session) = self.state.session() {
-            session.failures.banner_replaced();
-        }
-        let message = message.into();
-        notify_ui(if needs_settings {
-            self.sink.show_settings_error(message)
-        } else {
-            self.sink.show_error(message)
-        });
-    }
-
     /// Applies a live target change to the running translation session.
     /// The window sends none while a replacement session starts, which takes
     /// its targets from its own options.
@@ -576,14 +485,14 @@ impl Controller {
                 if let Some(targets) = control.targets() {
                     notify_ui(self.sink.set_session_targets(targets));
                 }
-                self.show_error(UNSUPPORTED, false);
+                self.banner.show(UNSUPPORTED, false);
                 return;
             }
             if !control.apply(change) {
                 warn!(?change, "a translation target change was refused");
             } else if let (Some(before), Some(after)) = (before, control.targets()) {
                 for removed in before.iter().filter(|target| !after.contains(*target)) {
-                    failures.retire(removed, &self.sink);
+                    failures.retire(removed);
                 }
             }
             // The window shows the session's targets as this reports them,
@@ -602,7 +511,8 @@ impl Controller {
             .find(|source| source.id() == options.source_id)
             .cloned()
         else {
-            self.show_error("The selected audio source is no longer available.", false);
+            self.banner
+                .show("The selected audio source is no longer available.", false);
             notify_ui(self.sink.set_running(false));
             notify_ui(self.sink.set_status("Ready"));
             return false;
@@ -610,25 +520,14 @@ impl Controller {
         let backend = match self.resolve_backend(&options) {
             Ok(backend) => backend,
             Err((message, needs_settings)) => {
-                self.show_error(message, needs_settings);
+                self.banner.show(message, needs_settings);
                 notify_ui(self.sink.set_running(false));
                 notify_ui(self.sink.set_status("Ready"));
                 return false;
             }
         };
         self.generation = self.generation.next();
-        // A new session retires the previous session's error, but an unsaved
-        // settings warning stays until a write succeeds.
-        match &self.preferences_save_error {
-            Some(message) => {
-                notify_ui(self.sink.show_error(message.clone()));
-                self.save_warning_shown = true;
-            }
-            None => {
-                notify_ui(self.sink.clear_error());
-                self.save_warning_shown = false;
-            }
-        }
+        let failures = self.banner.session_started();
         let session_sink = match self.sink.start_session(self.generation, &options) {
             Ok(sink) => sink,
             Err(error) => {
@@ -657,18 +556,15 @@ impl Controller {
                 history.recorder(self.generation.value(), &options, source.kind())
             }
         });
-        match start_pipeline(source, backend, session_sink, recorder) {
+        match start_pipeline(source, backend, session_sink, recorder, failures) {
             Ok(session) => {
-                session
-                    .failures
-                    .set_fallback(self.preferences_save_error.clone());
                 self.state = ControllerState::Running(session);
                 true
             }
             Err(message) => {
                 notify_ui(self.sink.set_running(false));
                 notify_ui(self.sink.set_status("Error"));
-                self.show_error(message, false);
+                self.banner.show(message, false);
                 false
             }
         }
@@ -735,7 +631,7 @@ impl Controller {
                 error!(message = %failure.message, "caption session failed");
                 notify_ui(self.sink.set_running(false));
                 notify_ui(self.sink.set_status("Error"));
-                self.show_error(failure.message, failure.needs_settings);
+                self.banner.show(failure.message, failure.needs_settings);
             }
         }
     }
@@ -750,43 +646,17 @@ impl Controller {
 
     /// Writes the authoritative preferences. On failure they still apply
     /// until LILOPOP quits, and the user is told they were not saved.
-    fn persist_preferences(&mut self) {
-        self.save_preferences_now();
-        if let Some(session) = self.state.session() {
-            session
-                .failures
-                .set_fallback(self.preferences_save_error.clone());
-        }
-    }
-
-    fn save_preferences_now(&mut self) {
+    fn persist_preferences(&self) {
         let Some(store) = &self.store else {
             return;
         };
         match store.save(&self.preferences) {
-            Ok(()) => {
-                // Clear the banner only if it still shows the save warning,
-                // not an error that replaced it since, such as a lane failure
-                // reported by a running session.
-                let lane_failure_shown = self
-                    .state
-                    .session()
-                    .is_some_and(|session| session.failures.shown());
-                if self.preferences_save_error.take().is_some()
-                    && self.save_warning_shown
-                    && !lane_failure_shown
-                {
-                    notify_ui(self.sink.clear_error());
-                }
-                self.save_warning_shown = false;
-            }
+            Ok(()) => self.banner.saved(),
             Err(error) => {
                 warn!(%error, "could not save preferences");
-                let message =
-                    format!("Couldn't save settings ({error}). Changes apply until LILOPOP quits.");
-                self.show_error(message.clone(), false);
-                self.save_warning_shown = true;
-                self.preferences_save_error = Some(message);
+                self.banner.save_failed(format!(
+                    "Couldn't save settings ({error}). Changes apply until LILOPOP quits."
+                ));
             }
         }
     }
@@ -993,6 +863,7 @@ fn start_pipeline(
     backend: Backend,
     sink: GtkCaptionSink,
     recorder: Option<Box<dyn TranscriptRecorder>>,
+    failures: LaneErrors,
 ) -> Result<PipelineSession, String> {
     let startup = Arc::new(StartupGate::new());
     let worker_startup = Arc::clone(&startup);
@@ -1000,7 +871,6 @@ fn start_pipeline(
     let worker_ready = Arc::clone(&backend_ready);
     let abandoned = Arc::new(AtomicBool::new(false));
     let worker_abandoned = Arc::clone(&abandoned);
-    let failures = LaneFailures::default();
     let worker_failures = failures.clone();
     let targets = match &backend {
         Backend::Online { targets, .. } => targets.clone(),
@@ -1056,8 +926,8 @@ struct BackendFlags {
     ready: Arc<AtomicBool>,
     /// Set by the controller when the session is being replaced.
     abandoned: Arc<AtomicBool>,
-    /// Translation targets whose session failed.
-    failures: LaneFailures,
+    /// Reports translation targets whose session failed.
+    failures: LaneErrors,
 }
 
 /// How long Translation waits after Stop for the service to deliver the rest
@@ -1124,14 +994,13 @@ fn open_backend(
             let on_status = Arc::new(move |target: Language, status: TargetStatus| {
                 if status == TargetStatus::Active {
                     ready.store(true, Ordering::Release);
-                    recovered.retire(target, &status_sink);
+                    recovered.retire(target);
                 }
                 notify_ui(status_sink.set_target_status(target, status));
             });
-            let failure_sink = sink.clone();
             let on_lane_failure = Arc::new(move |target: Language, error: &TranscriptionError| {
                 let message = format!("{} translation stopped: {error}", target.label());
-                failures.failed(target, message, &failure_sink);
+                failures.failed(target, message);
             });
             debug_assert_eq!(options.mode, ProcessingMode::Translation);
             Ok(Box::new(MultiTargetTranslation::start(
@@ -1265,10 +1134,11 @@ mod tests {
     };
 
     use super::{
-        ControllerState, CredentialActions, LaneFailures, PipelineSession, SessionFailure,
-        StartupGate, StartupPhase, credential_view, key_to_test, request_controller_shutdown,
+        ControllerState, CredentialActions, PipelineSession, SessionFailure, StartupGate,
+        StartupPhase, credential_view, key_to_test, request_controller_shutdown,
         start_audio_after_stt, take_completed_session,
     };
+    use crate::error_banner::{ErrorBanner, LaneErrors};
     use lcrt_core::{
         Language, LanguageSelection, PipelineError, ProcessingMode, RunSummary, SessionOptions,
         TranscriptionError, TranslationTargets,
@@ -1301,7 +1171,7 @@ mod tests {
             targets: None,
             offline_source: None,
             offline: false,
-            failures: LaneFailures::default(),
+            failures: lane_errors(),
         });
         assert!(!controller.vocabulary_is_offline());
         let options = |mode| SessionOptions {
@@ -1395,13 +1265,17 @@ mod tests {
             targets: None,
             offline_source: None,
             offline: false,
-            failures: LaneFailures::default(),
+            failures: lane_errors(),
         });
 
         request_controller_shutdown(&mut state);
 
         assert!(startup.is_cancelled());
         assert!(matches!(state, ControllerState::Terminated));
+    }
+
+    fn lane_errors() -> LaneErrors {
+        ErrorBanner::new(GtkCaptionSink::bridge().0).session_started()
     }
 
     /// A session whose end is reported through the returned sender.
@@ -1419,7 +1293,7 @@ mod tests {
             targets: None,
             offline_source: None,
             offline: false,
-            failures: LaneFailures::default(),
+            failures: lane_errors(),
         };
         (ended, session)
     }
@@ -1495,7 +1369,7 @@ mod tests {
                 targets: None,
                 offline_source: None,
                 offline: false,
-                failures: LaneFailures::default(),
+                failures: lane_errors(),
             });
             let completed = take_completed_session(&mut state).unwrap();
             assert!(completed.result.is_ok());
@@ -1503,38 +1377,6 @@ mod tests {
             assert!(completed.replacement.is_none());
             assert!(matches!(state, ControllerState::Idle));
         }
-    }
-
-    #[test]
-    fn a_lane_failure_is_retired_when_the_lane_recovers_or_goes() {
-        let (sink, _receiver) = GtkCaptionSink::bridge();
-        let failures = LaneFailures::default();
-        failures.failed(Language::Vietnamese, "Vietnamese stopped".to_owned(), &sink);
-        failures.failed(Language::English, "English stopped".to_owned(), &sink);
-        // English recovers: the banner goes back to Vietnamese's failure.
-        assert_eq!(
-            failures.retired(Language::English),
-            Some(Some("Vietnamese stopped".to_owned()))
-        );
-        // A target that never failed leaves the banner alone.
-        assert_eq!(failures.retired(Language::German), None);
-        // Vietnamese recovers or is removed: no failure is left to show.
-        assert_eq!(failures.retired(Language::Vietnamese), Some(None));
-        // A later error, such as unsaved settings, is never cleared by a
-        // lane that recovers.
-        failures.failed(Language::English, "English stopped".to_owned(), &sink);
-        assert!(failures.shown());
-        failures.banner_replaced();
-        assert!(!failures.shown());
-        assert_eq!(failures.retired(Language::English), None);
-        // A lane failure shown over an unsaved-settings warning gives the
-        // banner back to that warning when it recovers.
-        failures.set_fallback(Some("Couldn't save settings".to_owned()));
-        failures.failed(Language::English, "English stopped".to_owned(), &sink);
-        assert_eq!(
-            failures.retired(Language::English),
-            Some(Some("Couldn't save settings".to_owned()))
-        );
     }
 
     #[test]
@@ -1574,13 +1416,13 @@ mod tests {
             ))),
             offline_source: Some(Some(Language::Japanese)),
             offline: true,
-            failures: LaneFailures::default(),
+            failures: lane_errors(),
         });
         controller.save_preferences(Preferences::default());
-        assert!(controller.save_warning_shown);
+        assert!(controller.banner.shows_unsaved());
         controller.change_target(TargetChange::Add(Language::Japanese));
         // The banner now says why; a later good save must not clear that.
-        assert!(!controller.save_warning_shown);
+        assert!(!controller.banner.shows_unsaved());
         request_controller_shutdown(&mut controller.state);
         std::fs::remove_dir_all(directory).unwrap();
     }
