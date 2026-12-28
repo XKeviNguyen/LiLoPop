@@ -291,7 +291,7 @@ fn offline_group(
             model.set_subtitle(match (overridden, path) {
                 (true, _) => "Set by --model or LCRT_MODEL_PATH for this run",
                 (false, Some(_)) => "Custom Whisper model",
-                (false, None) => "Fast — built-in multilingual model",
+                (false, None) => "Built-in streaming model, for every language",
             });
             custom.set_active(path.is_some());
             file.set_visible(path.is_some());
@@ -374,8 +374,8 @@ impl TranslationRows {
             .title("Translation")
             .description(
                 "Choose lanes with the language chips next to Start, also while captions run: \
-                 click a chip to show or hide its lane, open its menu to pause or remove a \
-                 language, and use + to add one. Up to two translation languages; each is its \
+                 click a chip to show or hide its lane, open its menu to change, pause or \
+                 remove its language, and use + to add one. Up to two translation languages; each is its \
                  own session, and API charges apply for each.",
             )
             .build();

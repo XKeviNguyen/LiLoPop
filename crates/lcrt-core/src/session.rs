@@ -11,7 +11,7 @@ pub enum ProcessingMode {
     /// Local Whisper transcription; audio never leaves the device.
     #[default]
     OfflineCaptions,
-    /// Local transcription followed by local OPUS-MT translation.
+    /// Local transcription followed by local machine translation.
     OfflineTranslation,
     /// Streaming transcription by the online service.
     OnlineCaptions,
@@ -206,6 +206,30 @@ impl TranslationTargets {
         )
     }
 
+    /// These targets with `language` in front, for a lane that takes the
+    /// source lane's place, or `None` when [`Self::with_added`] refuses it.
+    pub fn with_leading(self, language: Language, source: Option<Language>) -> Option<Self> {
+        self.with_added(language, source).map(|_| Self {
+            first: language,
+            second: Some(self.first),
+        })
+    }
+
+    /// These targets with `new` in the place of `old`, or `None` when `old`
+    /// is not a target, or `new` already is one or is the spoken language.
+    pub fn with_replaced(
+        self,
+        old: Language,
+        new: Language,
+        source: Option<Language>,
+    ) -> Option<Self> {
+        let swap = |target| if target == old { new } else { target };
+        (self.contains(old) && !self.contains(new) && Some(new) != source).then(|| Self {
+            first: swap(self.first),
+            second: self.second.map(swap),
+        })
+    }
+
     /// These targets without `language`, or `None` when it is not a target
     /// or is the only one: a translation session always has a target.
     pub fn without(self, language: Language) -> Option<Self> {
@@ -285,6 +309,8 @@ pub enum TargetChange {
     Add(Language),
     /// Stop translating into a language and drop its lane.
     Remove(Language),
+    /// Translate into exactly these. Targets that stay go on undisturbed.
+    Set(TranslationTargets),
     /// Close a target's session, keeping its lane and text.
     Pause(Language),
     /// Open a paused or failed target's session again.
@@ -341,15 +367,16 @@ impl SessionOptions {
     /// Otherwise translation targets change live, and which lanes are shown
     /// is presentation only.
     pub fn needs_restart_for(&self, next: &SessionOptions) -> bool {
-        let spoken_changed = self.spoken_language != next.spoken_language;
-        self.mode != next.mode
-            || self.source_id != next.source_id
-            || (spoken_changed
-                && (self.mode != ProcessingMode::Translation
-                    || next
-                        .spoken_language
-                        .language()
-                        .is_some_and(|spoken| self.translation_targets.contains(spoken))))
+        // Targets change live, so the spoken language is compared with those
+        // running now, not only when it differs from the one at the start.
+        let spoken_matters = if self.mode == ProcessingMode::Translation {
+            next.spoken_language
+                .language()
+                .is_some_and(|spoken| self.translation_targets.contains(spoken))
+        } else {
+            self.spoken_language != next.spoken_language
+        };
+        self.mode != next.mode || self.source_id != next.source_id || spoken_matters
     }
 }
 
@@ -489,6 +516,11 @@ mod tests {
         assert!(!running.needs_restart_for(&options(Translation, "monitor", japanese)));
         let english = LanguageSelection::Language(Language::English);
         assert!(running.needs_restart_for(&options(Translation, "monitor", english)));
+        // Also when it is named again after its translation was added.
+        let mut added = options(Translation, "monitor", japanese);
+        added.translation_targets =
+            TranslationTargets::resolve(Some(Language::Japanese), None, None);
+        assert!(added.needs_restart_for(&options(Translation, "monitor", japanese)));
         // Captions send the spoken language to the backend.
         for mode in [
             OfflineCaptions,

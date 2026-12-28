@@ -1,0 +1,17 @@
+Streaming speech recognition
+
+Model: NVIDIA Nemotron 3.5 ASR Streaming 0.6B, OpenMDW-1.1:
+https://huggingface.co/nvidia/nemotron-3.5-asr-streaming-0.6b
+Official sherpa-onnx export and int8 quantization (1120 ms chunks).
+Exact file sources, hashes and destinations are recorded in models.json.
+
+sherpa-onnx native runtime, Apache-2.0:
+https://github.com/k2-fsa/sherpa-onnx
+Revision: 917bed95c8e5c7c18aa4d69fea42e9ef8ef0a60e, version 1.13.7
+Source archive SHA-256:
+acf539e930283442c4237b7b23a06ebe3bff10cbc00694a4f09a3580e3c10e9e
+
+ONNX Runtime and native dependencies are selected by the pinned sherpa source.
+Their archive checksums are verified by CMake. Their original licenses and
+notices are included in the streaming-native dependency directories.
+ONNX Runtime is MIT licensed; Eigen headers are MPL-2.0 licensed.

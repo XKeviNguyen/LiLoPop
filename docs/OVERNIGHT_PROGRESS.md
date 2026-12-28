@@ -1,6 +1,27 @@
 # Overnight Progress
 
-Updated: 2026-08-25 (Asia/Ho_Chi_Minh)
+Updated: 2026-12-28 (Asia/Ho_Chi_Minh)
+
+## 2026-12-28 — offline captions and translation in all languages
+
+Branch `feature/streaming-all-languages`, PR #41 into `develop`, release 2.1.0.
+
+- **Changed:** one streaming model (Nemotron 3.5) for every language and Auto
+  instead of Whisper Tiny and Zipformer; Hy-MT2 through llama.cpp instead of
+  OPUS-MT, for every language pair and Auto; Korean word spaces kept; capture
+  queue 8 → 256 chunks; Stop waits up to 8 s (was 1 s) for the last translation.
+- **Changed after first use:** unfinished sentences get a draft translation;
+  each chip's menu changes its lane's language, also in place of the original.
+- **Fixed after review of those changes:** a sentence lost its translation
+  after a quick pause and resume; a failed draft ended the session; Stop waited
+  for an outdated draft; Online Translation could translate into the spoken
+  language; chips lagged behind a new spoken language. Each logic fix has a test.
+- **Verified:** fmt, clippy, workspace tests, rustdoc, packaging tests, live
+  speech-to-translation runs, the extracted package on a virtual display. See
+  [the report](OFFLINE_LANGUAGES_ACCEPTANCE.md), which also lists what was not.
+- **Open:** use on real speech and on a 4 GB computer; a lighter
+  translation model for small computers; the custom Whisper model still repeats
+  phrases; this branch supersedes PR #32.
 
 ## Completed milestones
 

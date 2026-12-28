@@ -123,25 +123,28 @@ X11). Ubuntu ARM64 and Windows 10/11 are portability targets.
 ## 🧭 Four modes, one window
 
 <div align="center">
-<img src="docs/assets/lcrt-flow.svg" alt="Audio from the system or the microphone is captured with PipeWire and goes to exactly one backend: Whisper on this device, OpenAI realtime transcription, or OpenAI realtime translation. The result appears in the caption window, where selecting text asks for its meaning in context." width="100%">
+<img src="docs/assets/lcrt-flow.svg" alt="Audio from the system or the microphone is captured with PipeWire and goes to exactly one backend: local speech recognition on this device, OpenAI realtime transcription, or OpenAI realtime translation. The result appears in the caption window, where selecting text asks for its meaning in context." width="100%">
 </div>
 
 | Mode | Engine | Languages | Needs |
 | --- | --- | --- | --- |
-| Offline Captions | Bundled Whisper Tiny multilingual (Fast) | Auto, EN, JA, VI, ZH, KO, ES, FR, DE | Nothing after installation (Auto waits for about 5 s of speech before its first caption) |
-| Offline Translation | Whisper Tiny + local CTranslate2 / OPUS-MT int8 | Japanese↔English and Vietnamese↔English | Explicit spoken language and a supported target; no API key or internet |
+| Offline Captions | Nemotron 3.5 streaming speech model | Auto, EN, JA, VI, ZH, KO, ES, FR, DE | Nothing after installation; about 1.2 GB of free memory |
+| Offline Translation | The same speech model + Hy-MT2 1.8B, run by llama.cpp | One or two targets from the same eight languages, in any direction | Nothing after installation; about 2.5 GB of free memory |
 | Online Captions | OpenAI realtime transcription | The same eight languages, or Auto | Your OpenAI key and internet |
 | Online Translation | OpenAI realtime translation | One or two targets from the eight languages | Your OpenAI key and internet; charged per target |
 
-Offline translation shows the source immediately and translates each accepted
-sentence once, in order, in a separate CPU worker, so a translation you have
-read never changes under you. It never downloads at runtime or silently falls
-back online. Japanese↔Vietnamese pivot is not included.
+Offline translation shows the source immediately. A separate CPU worker drafts
+the sentence being spoken every few seconds and settles it when the sentence
+ends; a finished sentence never changes under you. It never downloads at runtime or silently falls
+back online. Every pair is translated directly, not through English.
 
 Each session uses exactly one backend. LILOPOP never switches to another backend
 or to a paid service on its own.
 
-Measured results for the new offline path are in [the focused acceptance report](docs/SHIP_FAST_ACCEPTANCE.md).
+Measured translation results are in [the translation acceptance report](docs/SHIP_FAST_ACCEPTANCE.md).
+That report covers the earlier OPUS-MT models. Offline measurements of the
+current speech and translation models are in
+[the offline language report](docs/OFFLINE_LANGUAGES_ACCEPTANCE.md).
 
 ### Multi-language lanes
 
@@ -168,11 +171,12 @@ Next to Start, a **language chip** stands for each lane, such as
 | Do this | And this happens |
 | --- | --- |
 | Click a chip | Its lane is hidden or shown again. Hiding only changes what you see: the lane keeps translating, so showing it again is instant. A hidden lane's chip stays, dimmed. At least one lane always stays visible. |
-| Open a chip's menu (its arrow) | **Pause translation** closes that language's session, so it stops costing anything, and keeps its text; **Resume translation** opens it again from the live audio. **Remove language** drops the lane. The other lanes keep running. |
+| Open a chip's menu (its arrow) | Lists the languages its lane can **change to**, at once and in place. **Pause translation** stops that language, so online it stops costing anything, and keeps its finished text; **Resume translation** continues from the live audio. **Remove language** drops the lane. The other lanes keep running. |
+| Open the original lane's menu | **Replace with translation** shows another language where the original was; click the dimmed chip to see the original again. With two translation languages, remove one first. **Spoken language** names what is being spoken. |
 | Click **+** | Lists the languages you can add. The new lane shows **Connecting…** and then translates from the live audio. The other lanes are not restarted. With two translation languages, + is disabled. |
 
-While a session is still starting, the chips only show and hide lanes; the
-other changes are available once captions have started. When every language
+While a session is still starting, the chips only show and hide lanes and set
+the spoken language; the other changes are available once captions have started. When every language
 is paused, the notice under the controls says that no audio is being sent.
 
 Changing mode or audio source restarts a session. In offline modes, changing the spoken language also restarts it.
@@ -210,21 +214,22 @@ every result are in [docs/V2_ACCEPTANCE.md](docs/V2_ACCEPTANCE.md).
 | Online Captions, Vietnamese | 2.1 s | 7.5% of words | 1.4 s |
 | Translation, English → Japanese | 1.7 s | not scored | 6.5 s |
 | Translation, Vietnamese → English | 2.0 s | original lane 7.7% of words | 7.1 s |
-| PR #30 Offline Captions, English (base model) | 2.3 s | recovers 93% of words* | 0.9 s |
-| PR #30 Offline Captions, Japanese (base model) | 3.5 s | recovers 79% of characters* | 0.9 s |
-| PR #30 Offline Captions, Vietnamese (base model) | 2.3 s | recovers 71% of words* | 0.9 s |
 
 - **Network drops:** after a 2 s cut in the middle of a session, captions
   were back 3.8 s later without an error.
 - **Online Translation takes a few seconds to stop** because the service delivers
   the last words of the translation after you press Stop.
-- **Offline Captions repeat phrases** on continuous speech, so their error
-  rate isn't comparable with the online rows. *Their rows give the share of
-  the reference the captions recover, in order. The repeats are the main
-  known quality issue, listed with the other [limitations](#-limitations).
-- **Offline on two CPUs:** limited to two logical CPUs and 2 GB of memory,
-  Offline Captions kept up with speech in all three languages, and used
-  under 500 MB.
+
+Offline Captions, scored on 15 clear read-aloud clips per language, not on
+the recordings above, so the two tables aren't comparable:
+
+| EN | JA | VI | ZH | KO | ES | FR | DE |
+| --- | --- | --- | --- | --- | --- | --- | --- |
+| 10.3% | 15.2%* | 12.8% | 19.4%* | 12.8%* | 4.0% | 11.5% | 7.6% |
+
+Error in words; *in characters. The clips come from FLEURS, which the speech
+model's authors list among its training data, so expect more mistakes in real
+use. Method and limits: [the offline language report](docs/OFFLINE_LANGUAGES_ACCEPTANCE.md).
 
 ## 🗂️ Caption history
 
@@ -268,9 +273,18 @@ The Debian package is built for the Ubuntu release it is built on. It needs
 `libgtk4-layer-shell0`, which Ubuntu packages from 24.10 onward. Ubuntu 26.04
 LTS is the tested release.
 
+On Ubuntu 26.04, download the `.deb` from
+[Releases](https://github.com/XKeviNguyen/LiLoPop/releases) and install it:
+
 ```sh
-scripts/build-deb.sh            # prints target/debian/lcrt_2.0.0_amd64.deb
-sudo apt install ./target/debian/lcrt_2.0.0_amd64.deb
+sudo apt install ./lcrt_2.1.0_amd64.deb
+```
+
+Or build it yourself:
+
+```sh
+scripts/build-deb.sh            # prints target/debian/lcrt_2.1.0_amd64.deb
+sudo apt install ./target/debian/lcrt_2.1.0_amd64.deb
 ```
 
 To replace an installed build of the same version, add `--reinstall`. A
@@ -280,12 +294,12 @@ reads a package in your home folder as root.
 Then open **LILOPOP Live Captions** from the app grid, or run `lcrt`. Offline
 Captions work at once, with no download and no setup.
 
-The package includes Whisper Tiny multilingual (78 MB), four int8 OPUS-MT
-models, and the local CTranslate2 runtime. No model setup is required.
+The package includes the speech model (682 MB), the translation model
+(1.13 GB) and the native runtimes for both. No model setup is required.
 Build-time downloads are pinned and verified with SHA-256; mismatches fail
 packaging. See [speech model pins](packaging/models.json),
-[translation model pins](packaging/translation-models.json), and
-[runtime wheel pins](packaging/translation-runtime.json).
+[translation model and engine pins](packaging/translation-models.json), and
+[streaming native source pins](packaging/native/runtime.json).
 
 ## 🚀 Use
 
@@ -293,11 +307,9 @@ packaging. See [speech model pins](packaging/models.json),
    **System audio**, microphones as **Microphone**. Then choose the language:
    - Offline and Online Captions: the spoken language, or **Auto** to have it
      detected. Captions are always in the spoken language; they are never
-     translated. Offline Auto shows nothing until it has heard about 5 s of
-     speech and is sure of the language; choosing the language skips that
-     wait and is the most accurate.
-   - Offline Translation: choose Japanese, English, or Vietnamese as the spoken
-     language, then a supported target with the language chips.
+     translated.
+   - Offline Translation: the spoken language or **Auto**, then the targets
+     with the language chips.
    - Online Translation: the language chips (see
      [Multi-language lanes](#multi-language-lanes)). The spoken language is
      detected automatically.
@@ -317,12 +329,13 @@ LILOPOP remembers the last mode, source, languages and which lanes you hid.
 
 <br>
 
-Offline Captions use the model installed with LILOPOP: Whisper Tiny
-multilingual (Fast), at `/usr/share/lcrt/models/ggml-tiny.bin`. Settings shows it as
-**Offline model: Built-in multilingual model**; there is nothing to choose.
+Every language and **Auto** use one bundled streaming model, in
+`/usr/share/lcrt/models/`. Offline Translation uses the same one. No model
+selection is required.
 
 Under **Settings → General → Advanced**, **Use a custom Whisper model** lets
-you pick another whisper.cpp model file instead. It is never required.
+you pick another whisper.cpp model file for every spoken language, including
+Japanese and Vietnamese. It is never required.
 Language support then depends on that model: an English-only model (such as
 `ggml-base.en.bin`) is refused for any spoken language other than English or
 Auto, rather than inventing English text for other speech.
@@ -380,7 +393,7 @@ this device. Everything it sends goes from your computer directly to OpenAI.
 ```mermaid
 flowchart LR
     PW["PipeWire capture<br>lcrt-audio-pipewire"] --> P["Caption pipeline<br>lcrt-core"]
-    P --> W["Whisper backend<br>lcrt-stt-whisper"]
+    P --> W["Local speech backends<br>lcrt-stt-sherpa, lcrt-stt-whisper"]
     P --> O["OpenAI realtime backends<br>lcrt-openai"]
     W --> C["Caption state<br>lcrt-core"]
     O --> C
@@ -397,7 +410,8 @@ flowchart LR
 | --- | --- |
 | `lcrt-core` | The portable domain: audio chunks, the caption pipeline, caption state, sessions, preferences, and the caption-history format, search and exporters. No OS-specific code. |
 | `lcrt-audio-pipewire` | PipeWire capture for microphones and system-output monitors. |
-| `lcrt-stt-whisper` | Local speech-to-text through whisper.cpp, with a bounded rolling window. |
+| `lcrt-stt-sherpa` | Built-in local speech-to-text: a streaming multilingual model through sherpa-onnx. |
+| `lcrt-stt-whisper` | Local speech-to-text with a custom Whisper model through whisper.cpp, with a bounded rolling window. |
 | `lcrt-openai` | Realtime transcription and translation over WebSocket, vocabulary lookups, and keyring-backed credentials. |
 | `lcrt-ui-gtk` | The GTK4 and libadwaita caption window, Settings, the History window and the vocabulary popover. |
 | `lcrt-app` | The `lcrt` binary: the controller that owns sessions, settings, credentials and the history writer. |
@@ -423,21 +437,20 @@ The portable core and its adapter boundaries are described in
 
 ## 🚧 Limitations
 
-- **Offline Captions repeat overlapping phrases** on continuous speech. V1
-  chose a visible repeat over silently losing words. A better fix is planned.
-- Offline accuracy and speed depend on the CPU. The built-in Tiny model is
-  small enough for modest hardware, so its Japanese and Vietnamese captions
-  contain more mistakes than the online service's.
-- **Offline Translation supports only Japanese↔English and Vietnamese↔English.**
-  It translates accepted sentences, so a phrase appears in translation once
-  its sentence ends or the speaker pauses. Its quality follows the offline
-  captions: when Whisper Tiny mishears the speech, the translation is wrong
-  too.
-  Japanese↔Vietnamese pivot is not included. A local worker error ends the
-  session with a clear message; Stop/Start retries it.
-- **Offline Auto takes about 5 s** of speech to choose a language, because
-  Whisper Tiny often mistakes the first seconds of Japanese or Vietnamese
-  for English. A short opening phrase may not be captioned.
+- Offline captions still mishear: names, numbers (often written as words),
+  very quiet audio and noisy speech suffer most, and Chinese captions
+  occasionally contain a word in another script.
+- **Offline Translation needs about 2.5 GB of free memory** and a 4-core CPU
+  to keep up comfortably; it is not suited to a 2 GB computer. When it falls
+  behind, it skips the oldest waiting sentence and marks the gap with "…".
+- **Offline Translation drafts unfinished sentences,** so the end of a lane
+  can change until its sentence is complete. The first words appear about 3 to
+  4 s after they are spoken, later with two translation languages. Its quality
+  follows the captions: when speech is misheard, the translation is wrong
+  too. A local worker error ends the session with a clear message;
+  Stop/Start retries it.
+- A **custom Whisper model** still repeats overlapping phrases on continuous
+  speech and can miss quiet speech. The built-in model does neither.
 - **Caption history** doesn't save Online Translation yet, and its times are
   approximate rather than word-accurate.
 - Audio sources are discovered at launch.
@@ -462,7 +475,7 @@ The portable core and its adapter boundaries are described in
 | **V1** | Live captions from the microphone and system audio, offline | ✅ Done |
 | **V2** | Online captions, real-time translation, vocabulary, secure key storage, appearance, Ubuntu package | ✅ Done |
 | **V2.x** | Offline translation, three themes, caption history and export | ✅ Done |
-| Next | More accurate offline Japanese and Vietnamese captions (streaming Zipformer) | 🧪 In progress |
+| Next | Accurate offline captions and translation in all eight languages | 🧪 In progress |
 | **V3** | Richer language help (grammar, examples), plus vocabulary history | 🔭 Planned |
 | Later | Ubuntu ARM64 and Windows 10/11 | 🔭 Planned |
 
@@ -485,6 +498,15 @@ scripts/install-gtk4-layer-shell.sh
 The layer-shell installer skips its checksum-verified source build when the
 system already provides GTK4 layer shell 1.0.4 or newer.
 
+Build the streaming runtime before compiling the application. This
+build fetches pinned source and verifies its hash:
+
+```sh
+scripts/build-sherpa-native.sh
+export SHERPA_ONNX_LIB_DIR="$PWD/target/sherpa-native/install/lib"
+export LD_LIBRARY_PATH="$SHERPA_ONNX_LIB_DIR${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
+```
+
 Run the same local quality gates as CI with:
 
 ```sh
@@ -494,7 +516,7 @@ cargo test --locked --workspace --all-features
 RUSTDOCFLAGS="-D warnings" cargo doc --locked --workspace --all-features --no-deps
 ```
 
-Fetch the built-in model once, then run from source. A build in `target/`
+Fetch the built-in speech models once, then run from source. A build in `target/`
 finds the model in `target/share/lcrt/models/`, where the script saves it:
 
 ```sh
