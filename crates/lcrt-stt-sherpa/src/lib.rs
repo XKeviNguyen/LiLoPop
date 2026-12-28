@@ -5,7 +5,10 @@ use std::{
     path::Path,
 };
 
-use lcrt_core::{AudioChunk, AudioConverter, Transcriber, TranscriptUpdate, TranscriptionError};
+use lcrt_core::{
+    AcceptedText, AudioChunk, AudioConverter, CaptionLane, Transcriber, TranscriptUpdate,
+    TranscriptionError,
+};
 use serde::Deserialize;
 use sha2::{Digest, Sha256};
 use sherpa_onnx::{OnlineRecognizer, OnlineRecognizerConfig, OnlineStream};
@@ -91,10 +94,14 @@ fn vocabulary_id(tokens: &str, tag: &str) -> Result<i32, TranscriptionError> {
         .ok_or_else(|| TranscriptionError::new(PACK_ERROR))
 }
 
-/// Current utterance only. Partials replace the hypothesis; endpoints commit it.
+/// The current utterance: partials replace the hypothesis; endpoints commit it.
 #[derive(Default)]
 struct Utterance {
     current: String,
+    /// Utterances committed so far, which number the accepted segments.
+    committed: u64,
+    /// Committed utterances not yet taken by the pipeline.
+    accepted: Vec<AcceptedText>,
 }
 
 impl Utterance {
@@ -117,10 +124,20 @@ impl Utterance {
     fn finalize(&mut self) -> Option<TranscriptUpdate> {
         let text = std::mem::take(&mut self.current);
         if text.is_empty() {
-            None
-        } else {
-            TranscriptUpdate::finalized(text).ok()
+            return None;
         }
+        self.committed += 1;
+        self.accepted.push(AcceptedText {
+            segment: self.committed,
+            lane: CaptionLane::Source,
+            text: text.clone(),
+            after_gap: false,
+        });
+        TranscriptUpdate::finalized(text).ok()
+    }
+
+    fn take_accepted(&mut self) -> Vec<AcceptedText> {
+        std::mem::take(&mut self.accepted)
     }
 }
 
@@ -305,6 +322,10 @@ impl Transcriber for StreamingTranscriber {
         updates.extend(self.utterance.finalize());
         Ok(updates)
     }
+
+    fn take_accepted(&mut self) -> Vec<AcceptedText> {
+        self.utterance.take_accepted()
+    }
 }
 
 #[cfg(test)]
@@ -366,6 +387,31 @@ mod tests {
             utterance.partial("một dự án mới").unwrap().unwrap().text(),
             "một dự án mới"
         );
+    }
+
+    #[test]
+    fn only_finished_utterances_are_accepted_once_in_order() {
+        let mut utterance = Utterance::default();
+        utterance.partial("một dự án cũ").unwrap();
+        // A replaceable hypothesis is not part of the transcript.
+        assert!(utterance.take_accepted().is_empty());
+        utterance.partial("một dự án mới").unwrap();
+        utterance.finalize().unwrap();
+        // An endpoint without speech accepts nothing.
+        assert!(utterance.finalize().is_none());
+        utterance.partial("今日は").unwrap();
+        utterance.finalize().unwrap();
+        let source = |segment, text: &str| AcceptedText {
+            segment,
+            lane: CaptionLane::Source,
+            text: text.to_owned(),
+            after_gap: false,
+        };
+        assert_eq!(
+            utterance.take_accepted(),
+            [source(1, "một dự án mới"), source(2, "今日は")]
+        );
+        assert!(utterance.take_accepted().is_empty());
     }
 
     #[test]
