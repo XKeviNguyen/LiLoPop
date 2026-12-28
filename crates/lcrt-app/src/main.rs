@@ -1,4 +1,5 @@
 mod controller;
+mod error_banner;
 mod history;
 mod models;
 mod offline_translation;
