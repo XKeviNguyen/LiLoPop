@@ -26,6 +26,9 @@ Branch `fix/session-state-bugs`, from `develop` after 2.1.0 (PR #42 brought
   the error banner (`error_banner.rs`), the online session. An independent
   review of all of it found one regression in the fixes (a history error hidden
   by its own session's start), fixed with a test.
+- **Flaky tests fixed:** two source-lane tests expected a translation in the same
+  update as its words, though they arrive as separate messages. One failed in CI;
+  a delay between the messages made both fail on `develop` too.
 - **Open:** a start that finds no audio source now returns the window to Ready;
   that path has no test, and cannot be reached while the source list is fixed.
   Online modes were not tried with the real service.
