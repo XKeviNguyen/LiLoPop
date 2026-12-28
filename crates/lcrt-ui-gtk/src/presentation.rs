@@ -13,9 +13,10 @@ use crate::theme::palette;
 pub(crate) enum SessionPhase {
     /// No session.
     Idle,
-    /// Start was requested and the session is loading or connecting.
+    /// Start was requested; the controller has not started the session yet.
     Starting,
-    /// The session is capturing and captioning.
+    /// The controller has started the session, so live changes reach it. Its
+    /// model may still be loading, or its connection opening.
     Running,
     /// Stop was requested and the session is finishing.
     Stopping,
@@ -180,6 +181,54 @@ pub(crate) fn active_status(mode: ProcessingMode) -> &'static str {
     match mode {
         ProcessingMode::Translation | ProcessingMode::OfflineTranslation => "Translating…",
         ProcessingMode::OfflineCaptions | ProcessingMode::OnlineCaptions => "Listening…",
+    }
+}
+
+/// The status text to show for `status` from the controller, if any: the last
+/// captions still arrive while a session stops, and must not make it look as
+/// if it were listening again.
+pub(crate) fn shown_status(
+    phase: SessionPhase,
+    status: String,
+    mode: ProcessingMode,
+) -> Option<String> {
+    if phase == SessionPhase::Stopping {
+        return None;
+    }
+    Some(if status == "Listening…" {
+        active_status(mode).to_owned()
+    } else {
+        status
+    })
+}
+
+/// Whose message the error banner shows.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub(crate) enum Banner {
+    #[default]
+    Hidden,
+    /// The window's own, such as a problem with caption history.
+    Window,
+    /// The controller's.
+    Controller,
+}
+
+impl Banner {
+    /// The controller retired its error. It doesn't know the window's own.
+    pub(crate) fn controller_cleared(self) -> Self {
+        match self {
+            Self::Controller => Self::Hidden,
+            other => other,
+        }
+    }
+
+    /// A new session started, which retires the last one's problem. The
+    /// controller decides about its own error itself.
+    pub(crate) fn session_started(self) -> Self {
+        match self {
+            Self::Window => Self::Hidden,
+            other => other,
+        }
     }
 }
 
@@ -367,9 +416,9 @@ mod tests {
     };
 
     use super::{
-        LaneLayout, SessionPhase, caption_css, css_font_family, lane_layout, lane_status_text,
-        merge_target_statuses, open_sessions, preferred_source_index, privacy_notice,
-        translation_status,
+        Banner, LaneLayout, SessionPhase, caption_css, css_font_family, lane_layout,
+        lane_status_text, merge_target_statuses, open_sessions, preferred_source_index,
+        privacy_notice, shown_status, translation_status,
     };
     use lcrt_core::{
         CaptionLane, GeneralPreferences, Language, LanguageSelection, TargetStatus,
@@ -596,6 +645,38 @@ mod tests {
         assert!(!SessionPhase::Idle.controls(false).start_sensitive);
         assert_eq!(SessionPhase::Starting.controls(true).start_label, "Stop");
         assert!(!SessionPhase::Stopping.controls(true).start_sensitive);
+    }
+
+    #[test]
+    fn late_captions_never_replace_the_stopping_status() {
+        let shown = |phase, status: &str| {
+            shown_status(phase, status.to_owned(), ProcessingMode::OfflineCaptions)
+        };
+        // The last captions arrive while the session finishes.
+        assert_eq!(shown(SessionPhase::Stopping, "Listening…"), None);
+        assert_eq!(shown(SessionPhase::Stopping, "Final"), None);
+        // The session's end moves the window to Idle first.
+        assert_eq!(shown(SessionPhase::Idle, "Error").as_deref(), Some("Error"));
+        assert_eq!(
+            shown_status(
+                SessionPhase::Running,
+                "Listening…".to_owned(),
+                ProcessingMode::OfflineTranslation
+            )
+            .as_deref(),
+            Some("Translating…")
+        );
+    }
+
+    #[test]
+    fn the_controller_clears_only_its_own_error() {
+        assert_eq!(Banner::Controller.controller_cleared(), Banner::Hidden);
+        // Saving settings again must not hide that history isn't saved.
+        assert_eq!(Banner::Window.controller_cleared(), Banner::Window);
+        // A new session retires the last one's problem; the controller has
+        // already decided about its own.
+        assert_eq!(Banner::Window.session_started(), Banner::Hidden);
+        assert_eq!(Banner::Controller.session_started(), Banner::Controller);
     }
 
     #[test]

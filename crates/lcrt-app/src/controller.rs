@@ -505,10 +505,10 @@ impl Controller {
                 _ => false,
             });
             if refused {
-                notify_ui(self.sink.show_error(UNSUPPORTED));
                 if let Some(targets) = control.targets() {
                     notify_ui(self.sink.set_session_targets(targets));
                 }
+                self.show_error(UNSUPPORTED, false);
                 return;
             }
             if !control.apply(change) {
@@ -1393,6 +1393,54 @@ mod tests {
             failures.retired(Language::English),
             Some(Some("Couldn't save settings".to_owned()))
         );
+    }
+
+    #[test]
+    fn a_refused_language_takes_the_banner_from_the_save_warning() {
+        use super::{Controller, RunOverrides};
+        use crate::settings::SettingsStore;
+        use lcrt_core::{Preferences, TargetChange, TranslationTargets};
+        use lcrt_openai::lanes::TargetControl;
+        let directory =
+            std::env::temp_dir().join(format!("lcrt-controller-banner-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&directory);
+        std::fs::create_dir_all(&directory).unwrap();
+        // The settings folder can't be created where a file is.
+        let blocked = directory.join("settings");
+        std::fs::write(&blocked, "").unwrap();
+        let (sink, _receiver) = GtkCaptionSink::bridge();
+        let mut controller = Controller::new(
+            RunOverrides::default(),
+            Vec::new(),
+            sink,
+            Preferences::default(),
+            Some(SettingsStore::at(blocked)),
+            None,
+            None,
+        );
+        let (_sender, result) = sync_channel(1);
+        controller.state = ControllerState::Active(PipelineSession {
+            startup: Arc::new(StartupGate::new()),
+            result,
+            worker: thread::spawn(|| {}),
+            backend_ready: Arc::new(AtomicBool::new(true)),
+            abandoned: Arc::new(AtomicBool::new(false)),
+            targets: Some(TargetControl::new(TranslationTargets::resolve(
+                Some(Language::English),
+                None,
+                Some(Language::Japanese),
+            ))),
+            offline_source: Some(Some(Language::Japanese)),
+            offline: true,
+            failures: LaneFailures::default(),
+        });
+        controller.save_preferences(Preferences::default());
+        assert!(controller.save_warning_shown);
+        controller.change_target(TargetChange::Add(Language::Japanese));
+        // The banner now says why; a later good save must not clear that.
+        assert!(!controller.save_warning_shown);
+        request_controller_shutdown(&mut controller.state);
+        std::fs::remove_dir_all(directory).unwrap();
     }
 
     #[test]

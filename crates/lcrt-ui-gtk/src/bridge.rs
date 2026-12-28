@@ -195,6 +195,9 @@ impl UiPresentation {
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub(crate) struct UiUpdate {
     pub(crate) presentation: Option<UiPresentation>,
+    /// A session started since the last poll. Never held back behind a
+    /// caption, so what it retires can't include later errors.
+    pub(crate) session_started: bool,
     pub(crate) error: Option<Option<String>>,
     pub(crate) error_needs_settings: bool,
     pub(crate) credential: Option<CredentialView>,
@@ -209,6 +212,7 @@ struct BridgeState {
     pending_final: Option<UiPresentation>,
     current: UiPresentation,
     latest_caption: Option<(u64, CaptionStatus)>,
+    session_started: bool,
     error: Option<Option<String>>,
     error_needs_settings: bool,
     credential: Option<CredentialView>,
@@ -225,6 +229,7 @@ impl Default for BridgeState {
             pending_final: None,
             current: UiPresentation::default(),
             latest_caption: None,
+            session_started: false,
             error: None,
             error_needs_settings: false,
             credential: None,
@@ -294,6 +299,7 @@ impl GtkCaptionSink {
             state.current_generation = generation;
             state.begin_session();
             state.current.started = Some(options);
+            state.session_started = true;
         })?;
         let mut handle = self.clone();
         handle.generation = Some(generation);
@@ -495,6 +501,7 @@ impl GtkCaptionReceiver {
             .or_else(|| (!state.current.is_empty()).then(|| std::mem::take(&mut state.current)));
         let update = UiUpdate {
             presentation,
+            session_started: std::mem::take(&mut state.session_started),
             error: state.error.take(),
             error_needs_settings: state.error_needs_settings,
             credential: state.credential.take(),
@@ -564,9 +571,31 @@ mod tests {
         assert_eq!(presentation(&receiver).started, None);
     }
 
+    #[test]
+    fn a_session_start_never_waits_behind_a_caption_not_yet_seen() {
+        let (controller, receiver) = GtkCaptionSink::bridge();
+        let first = SessionGeneration::default().next();
+        let mut old = controller
+            .start_session(first, &translation_options())
+            .unwrap();
+        assert!(receiver.take_update().unwrap().session_started);
+        let mut captions = CaptionState::new();
+        old.publish(snapshot(&mut captions, "last words", true))
+            .unwrap();
+        controller
+            .start_session(first.next(), &translation_options())
+            .unwrap();
+        controller.set_history(HistoryStatus::StorageFull).unwrap();
+        // The new session's history problem comes with its start, not before.
+        let update = receiver.take_update().unwrap();
+        assert_eq!(update.history, Some(HistoryStatus::StorageFull));
+        assert!(update.session_started);
+        assert!(!receiver.take_update().unwrap().session_started);
+    }
+
     use super::{
         CaptionUiAction, CredentialTone, CredentialView, EnteredApiKey, GtkCaptionSink,
-        VocabularyOutcome, VocabularyProblem,
+        HistoryStatus, VocabularyOutcome, VocabularyProblem,
     };
 
     fn snapshot(
